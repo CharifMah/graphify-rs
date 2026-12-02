@@ -242,41 +242,80 @@ pub(crate) fn full_match<'a>(cap: &regex::Captures<'a>) -> &'a str {
     cap.get(0).unwrap().as_str()
 }
 
+// Identifier scan used by call inference: one pass per function body instead
+// of one regex per candidate callee.
+re!(RE_IDENTIFIER, r"[A-Za-z_][A-Za-z0-9_]*");
+
 /// Simple call-graph inference: for each function body, look for occurrences
 /// of other known function names.
+///
+/// The name is matched as a call (`Name(`), as a path (`Type::Name(`) and as a
+/// value passed around (`and_then(Name)`, `map(Name)`, `spawn(Name)`), which a
+/// call-site-only scan cannot see.
 pub(crate) fn infer_calls(
     functions: &[(String, String, usize, usize)], // (name, id, start_line, end_line)
     source_lines: &[&str],
     path: &Path,
 ) -> Vec<GraphEdge> {
+    let names: HashMap<&str, &str> = functions
+        .iter()
+        .map(|(name, id, _, _)| (name.as_str(), id.as_str()))
+        .collect();
     let mut edges = Vec::new();
+
     for (_caller_name, caller_id, start, end) in functions {
         let body = source_lines
             .get(*start..*end)
             .unwrap_or_default()
             .join("\n");
-        for (callee_name, callee_id, _, _) in functions {
-            if caller_id == callee_id {
+        let mut called: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+        for mat in RE_IDENTIFIER.find_iter(&body) {
+            let Some(callee_id) = names.get(mat.as_str()).copied() else {
+                continue;
+            };
+            if callee_id == caller_id.as_str() || called.contains(callee_id) {
                 continue;
             }
-            let pattern = format!(r"\b{}\s*\(", regex::escape(callee_name));
-            if let Ok(re) = regex::Regex::new(&pattern) {
-                for mat in re.find_iter(&body) {
-                    let start = mat.start();
-                    if start > 0 && body.as_bytes()[start - 1] == b'.' {
-                        continue;
-                    }
-                    edges.push(make_edge(
-                        caller_id,
-                        callee_id,
-                        "calls",
-                        path,
-                        Confidence::Inferred,
-                    ));
-                    break;
-                }
+            if is_definition_site(&body, mat.start()) || is_comment_or_string(&body, mat.start()) {
+                continue;
             }
+            called.insert(callee_id);
+            edges.push(make_edge(
+                caller_id,
+                callee_id,
+                "calls",
+                path,
+                Confidence::Inferred,
+            ));
         }
     }
     edges
+}
+
+/// True when the identifier sits right after a declaration keyword, that is
+/// inside the body of a nested definition rather than a use of the symbol.
+fn is_definition_site(body: &str, start: usize) -> bool {
+    let before = &body[..start];
+    let keyword = before
+        .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .find(|word| !word.is_empty())
+        .unwrap_or("");
+    matches!(
+        keyword,
+        "fn" | "struct" | "enum" | "trait" | "impl" | "type" | "mod" | "class" | "interface"
+            | "def" | "function" | "func" | "let" | "const" | "static"
+    )
+}
+
+/// True when the identifier appears in a line comment or inside a string
+/// literal, where it is text rather than a call.
+fn is_comment_or_string(body: &str, start: usize) -> bool {
+    let line_start = body[..start].rfind('\n').map_or(0, |index| index + 1);
+    let prefix = &body[line_start..start];
+    let code = match prefix.find("//") {
+        Some(index) if prefix[..index].matches('"').count() % 2 == 0 => return true,
+        _ => prefix,
+    };
+    code.matches('"').count() % 2 == 1
 }

@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use graphify_core::graph::KnowledgeGraph;
+use graphify_core::model::{GraphNode, NodeType};
 
 // ---------------------------------------------------------------------------
 // Tokenizer
@@ -59,19 +60,25 @@ pub fn tokenize(input: &str) -> Vec<String> {
 ///
 /// Built from a [`KnowledgeGraph`] via [`SearchIndex::build`]. Each node contributes
 /// tokens from its **label**, **id**, and **source_file**, each with a different base
-/// weight plus a degree-based boost.
+/// weight plus a degree-based boost, scaled by a node-type factor so that symbols
+/// outrank imports and modules.
 pub struct SearchIndex {
     /// token -> [(node_id, weight)]
     index: HashMap<String, Vec<(String, f64)>>,
+    /// token -> number of distinct nodes carrying it
+    doc_freq: HashMap<String, usize>,
+    /// token -> stemmed token
+    stems: HashMap<String, String>,
+    node_count: usize,
 }
 
 impl SearchIndex {
     /// Build the inverted index from a knowledge graph.
     ///
     /// Token weights:
-    /// - Label token: `2.0 + ln_1p(degree) * 0.1`
-    /// - Id token:    `1.0 + ln_1p(degree) * 0.1`
-    /// - Source file token: `0.5 + ln_1p(degree) * 0.1`
+    /// - Label token: `(2.0 + ln_1p(degree) * 0.1) * type_factor`
+    /// - Id token:    `(1.0 + ln_1p(degree) * 0.1) * type_factor`
+    /// - Source file token: `(0.5 + ln_1p(degree) * 0.1) * type_factor`
     ///
     /// Note: the same token from multiple fields (label + id) stacks additively,
     /// rewarding nodes whose token appears in multiple fields.
@@ -82,13 +89,12 @@ impl SearchIndex {
             let Some(node) = graph.get_node(&node_id) else {
                 continue;
             };
-            let degree = graph.degree(&node_id) as f64;
-            let degree_boost = degree.ln_1p() * 0.1;
+            let degree_boost = (graph.degree(&node_id) as f64).ln_1p() * 0.1;
+            let factor = type_factor(node);
 
-            // Helper: insert tokens with a given base weight.
             let mut insert = |text: &str, base: f64| {
                 for tok in tokenize(text) {
-                    let weight = base + degree_boost;
+                    let weight = (base + degree_boost) * factor;
                     index
                         .entry(tok)
                         .or_default()
@@ -101,46 +107,210 @@ impl SearchIndex {
             insert(&node.source_file, 0.5);
         }
 
-        SearchIndex { index }
+        let mut doc_freq: HashMap<String, usize> = HashMap::with_capacity(index.len());
+        for (token, entries) in &index {
+            let mut ids: Vec<&str> = entries.iter().map(|(id, _)| id.as_str()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            doc_freq.insert(token.clone(), ids.len());
+        }
+        let stems: HashMap<String, String> =
+            index.keys().map(|t| (t.clone(), stem(t))).collect();
+
+        SearchIndex {
+            index,
+            doc_freq,
+            stems,
+            node_count: graph.node_count(),
+        }
     }
 
-    /// Search for nodes matching any of the given terms.
+    /// Search for nodes matching the given terms.
     ///
-    /// Each term is tokenized and matched against the index using **exact** and
-    /// **prefix** matching. Scores are aggregated per node. Results are returned
-    /// sorted by descending score.
-    ///
-    /// Prefix matches receive half the weight of an exact match.
+    /// Terms are tokenized, stop words are dropped, and each token is matched
+    /// against the vocabulary using exact, stem and prefix matching weighted by
+    /// its inverse document frequency. Rare tokens decide the ranking, nodes
+    /// matching several query tokens are boosted by coverage, and results come
+    /// back sorted by descending score.
     pub fn search(&self, terms: &[String]) -> Vec<(f64, String)> {
-        let mut scores: HashMap<String, f64> = HashMap::new();
+        let raw: Vec<String> = terms.iter().flat_map(|t| tokenize(t)).collect();
+        if raw.is_empty() {
+            return Vec::new();
+        }
 
-        let term_tokens: Vec<String> = terms.iter().flat_map(|t| tokenize(t)).collect();
-
-        for term_tok in &term_tokens {
-            // Exact match.
-            if let Some(entries) = self.index.get(term_tok) {
-                for (node_id, weight) in entries {
-                    *scores.entry(node_id.clone()).or_default() += weight;
-                }
+        let mut query: Vec<String> = Vec::new();
+        for token in raw.iter().filter(|t| !is_stop_word(t)) {
+            if !query.contains(token) {
+                query.push(token.clone());
             }
-
-            // PERF: prefix match is O(vocabulary size). Acceptable for graphs up to ~10k nodes.
-            // A future optimization would use a sorted token list or BTreeMap for range scan.
-            for (token, entries) in &self.index {
-                if token != term_tok && token.starts_with(term_tok) {
-                    for (node_id, weight) in entries {
-                        *scores.entry(node_id.clone()).or_default() += weight * 0.5;
-                    }
+        }
+        if query.is_empty() {
+            for token in raw {
+                if !query.contains(&token) {
+                    query.push(token);
                 }
             }
         }
 
+        let mut scores: HashMap<String, f64> = HashMap::new();
+        let mut matched: HashMap<String, usize> = HashMap::new();
+
+        for term in &query {
+            let term_stem = stem(term);
+            let mut best: HashMap<&str, f64> = HashMap::new();
+
+            for (token, entries) in &self.index {
+                let token_stem = self.stems.get(token).map_or("", String::as_str);
+                let similarity = token_match(term, &term_stem, token, token_stem);
+                if similarity == 0.0 {
+                    continue;
+                }
+                let df = self.doc_freq.get(token).copied().unwrap_or(1) as f64;
+                let idf = (1.0 + self.node_count as f64 / df).ln();
+                for (node_id, weight) in entries {
+                    let score = weight * similarity * idf;
+                    best.entry(node_id.as_str())
+                        .and_modify(|current: &mut f64| {
+                            if score > *current {
+                                *current = score;
+                            }
+                        })
+                        .or_insert(score);
+                }
+            }
+
+            for (node_id, score) in best {
+                *scores.entry(node_id.to_string()).or_default() += score;
+                *matched.entry(node_id.to_string()).or_default() += 1;
+            }
+        }
+
+        let query_len = query.len() as f64;
         let mut results: Vec<(f64, String)> = scores
             .into_iter()
-            .map(|(node_id, score)| (score, node_id))
+            .map(|(node_id, score)| {
+                let hits = matched.get(&node_id).copied().unwrap_or(1) as f64;
+                let coverage = 0.4 + 0.6 * (hits / query_len).min(1.0);
+                (score * coverage, node_id)
+            })
             .collect();
-        results.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        results.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
         results
+    }
+}
+
+/// Function words and generic development vocabulary that carry no signal.
+const STOP_WORDS: &[&str] = &[
+    "the", "a", "an", "and", "or", "but", "if", "then", "than", "that", "this", "these",
+    "those", "with", "without", "from", "into", "onto", "for", "per", "via", "about", "over",
+    "under", "between", "through", "during", "before", "after", "above", "below", "when",
+    "where", "while", "what", "which", "who", "whom", "whose", "how", "why", "does", "did",
+    "do", "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "can",
+    "could", "should", "would", "will", "shall", "may", "might", "must", "not", "no", "yes",
+    "any", "all", "some", "each", "every", "both", "few", "more", "most", "other", "same",
+    "such", "only", "own", "just", "also", "there", "here", "its", "it", "they", "them",
+    "their", "we", "our", "you", "your", "i", "me", "my", "he", "she", "his", "her",
+    "code", "codes", "file", "files", "source", "sources", "work", "works", "working",
+    "use", "uses", "used", "using", "call", "calls", "called", "calling", "thing", "things",
+    "part", "parts", "way", "ways", "get", "gets", "make", "makes", "made",
+    "function", "functions", "method", "methods", "module", "modules", "class", "classes",
+    "type", "types", "struct", "structs", "enum", "trait", "traits", "impl", "implement",
+    "implementation", "implemented", "defines", "defined", "define", "definition", "declared",
+    "located", "find", "finds", "found", "show", "shows", "tell", "tells", "give",
+    "gives", "look", "looks", "want", "wants", "need", "needs", "please",
+    "le", "la", "les", "un", "une", "des", "du", "de", "au", "aux", "et", "ou", "où",
+    "qui", "que", "quoi", "quel", "quelle", "quels", "quelles", "dans", "sur", "sous",
+    "par", "pour", "avec", "sans", "vers", "chez", "entre", "est", "sont", "être", "été",
+    "a", "as", "ont", "avoir", "comment", "pourquoi", "quand", "combien", "fait", "faire",
+    "faites", "trouve", "trouver", "montre", "donne", "donner", "utilise", "utiliser",
+    "appelle", "appeler", "appelé", "sert", "servir", "fonction", "fonctions", "méthode",
+    "méthodes", "fichier", "fichiers", "module", "modules", "classe", "classes", "type",
+    "types", "code", "codes", "ce", "cet", "cette", "ces", "son", "sa", "ses", "leur",
+    "leurs", "il", "elle", "ils", "elles", "on", "nous", "vous", "je", "tu", "se", "s",
+    "ne", "pas", "plus", "moins", "très", "tout", "tous", "toute", "toutes", "même",
+];
+
+fn is_stop_word(token: &str) -> bool {
+    STOP_WORDS.contains(&token)
+}
+
+/// Light English suffix stripping, conservative enough to keep short tokens intact.
+fn stem(token: &str) -> String {
+    const SUFFIXES: &[&str] = &[
+        "ations", "ation", "ements", "ement", "ities", "ity", "ings", "ing", "ions", "ion",
+        "ies", "ed", "es", "s",
+    ];
+    for suffix in SUFFIXES {
+        if let Some(base) = token.strip_suffix(suffix) {
+            if base.len() >= 4 {
+                return base.to_string();
+            }
+        }
+    }
+    token.to_string()
+}
+
+/// Similarity between a query token and a vocabulary token, `0.0` when unrelated.
+fn token_match(term: &str, term_stem: &str, token: &str, token_stem: &str) -> f64 {
+    if term == token {
+        return 1.0;
+    }
+    let mut similarity: f64 = 0.0;
+    if term_stem == token_stem {
+        similarity = similarity.max(0.9);
+    }
+    if token.len() >= 3 && token.starts_with(term) {
+        similarity = similarity.max(0.6);
+    }
+    if term.len() >= 3 && term.starts_with(token) {
+        similarity = similarity.max(0.45);
+    }
+    if term_stem.len() >= 4 && token_stem.len() >= 4 {
+        if token_stem.starts_with(term_stem) {
+            similarity = similarity.max(0.55);
+        } else if term_stem.starts_with(token_stem) {
+            similarity = similarity.max(0.4);
+        } else if shares_a_stem(term_stem, token_stem) {
+            similarity = similarity.max(0.35);
+        }
+    }
+    similarity
+}
+
+/// True when two stems share a long enough prefix to come from the same
+/// English root: `resolut`/`resolve`, `visibil`/`visible`.
+fn shares_a_stem(left: &str, right: &str) -> bool {
+    let prefix = left
+        .chars()
+        .zip(right.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let shortest = left.chars().count().min(right.chars().count());
+    prefix >= 5 && prefix * 10 >= shortest * 6
+}
+
+/// Prefer symbols over structural nodes: imports and modules must not outrank
+/// the functions and types they mention.
+fn type_factor(node: &GraphNode) -> f64 {
+    if node.id.contains("_import_") {
+        return 0.25;
+    }
+    match node.node_type {
+        NodeType::Function
+        | NodeType::Method
+        | NodeType::Struct
+        | NodeType::Class
+        | NodeType::Enum
+        | NodeType::Trait
+        | NodeType::Interface
+        | NodeType::Constant => 1.0,
+        NodeType::File => 0.7,
+        NodeType::Module | NodeType::Namespace | NodeType::Package => 0.6,
+        _ => 0.8,
     }
 }
 
@@ -163,6 +333,18 @@ mod tests {
             source_file: source_file.into(),
             source_location: None,
             node_type: NodeType::Class,
+            community: None,
+            extra: HashMap::new(),
+        }
+    }
+
+    fn make_typed_node(id: &str, label: &str, source_file: &str, node_type: NodeType) -> GraphNode {
+        GraphNode {
+            id: id.into(),
+            label: label.into(),
+            source_file: source_file.into(),
+            source_location: None,
+            node_type,
             community: None,
             extra: HashMap::new(),
         }
@@ -553,6 +735,65 @@ mod tests {
             "label token ({}) should score higher than source_file-only token ({})",
             label_score,
             rs_score
+        );
+    }
+
+    #[test]
+    fn search_reversed_prefix_matches_the_symbol() {
+        let mut g = KnowledgeGraph::new();
+        g.add_node(make_typed_node(
+            "passes_resolvedeferred",
+            "ResolveDeferred()",
+            "src/passes.rs",
+            NodeType::Function,
+        ))
+        .unwrap();
+        g.add_node(make_typed_node(
+            "passes_renderer",
+            "Renderer",
+            "src/passes.rs",
+            NodeType::Function,
+        ))
+        .unwrap();
+        let idx = SearchIndex::build(&g);
+        let results = idx.search(&["resolution".to_string()]);
+
+        assert!(!results.is_empty());
+        assert_eq!(results[0].1, "passes_resolvedeferred");
+    }
+
+    #[test]
+    fn search_prefers_a_symbol_over_an_import() {
+        let mut g = KnowledgeGraph::new();
+        g.add_node(make_typed_node(
+            "src_import_nanite_pages",
+            "genesia::nanite::{Page, Pages, Resolve}",
+            "src/a.rs",
+            NodeType::Module,
+        ))
+        .unwrap();
+        g.add_node(make_typed_node(
+            "src_resolve_page",
+            "ResolvePage()",
+            "src/b.rs",
+            NodeType::Function,
+        ))
+        .unwrap();
+        let idx = SearchIndex::build(&g);
+        let results = idx.search(&["resolve".to_string(), "page".to_string()]);
+
+        assert!(!results.is_empty());
+        assert_eq!(results[0].1, "src_resolve_page");
+    }
+
+    #[test]
+    fn search_drops_stop_words() {
+        let g = make_graph();
+        let idx = SearchIndex::build(&g);
+        let results = idx.search(&["where is the code".to_string()]);
+        assert!(
+            results.is_empty(),
+            "a question made only of stop words matches nothing, got {results:?}"
         );
     }
 }

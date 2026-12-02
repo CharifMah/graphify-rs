@@ -25,13 +25,18 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "get_node",
-            "description": "Get details of a specific node by its ID, including label, type, source file, community, and neighbors.",
+            "description": "Get details of a specific node by its ID, including label, type, source file, community, and its neighbors (bounded by limit, with the total count).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": {
                         "type": "string",
                         "description": "The node ID to look up"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of neighbors to return (default: 40)",
+                        "default": 40
                     }
                 },
                 "required": ["node_id"]

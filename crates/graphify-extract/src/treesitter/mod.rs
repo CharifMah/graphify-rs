@@ -178,15 +178,49 @@ fn collect_callees_recursive(
     config: &TsConfig,
     callees: &mut Vec<String>,
 ) {
-    if config.call_types.contains(&node.kind())
-        && let Some(name) = extract_callee_name(node, source, config)
-    {
-        callees.push(name);
+    if config.call_types.contains(&node.kind()) {
+        if let Some(name) = extract_callee_name(node, source, config) {
+            callees.push(name);
+        }
+        collect_argument_values(node, source, callees);
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_callees_recursive(child, source, config, callees);
+    }
+}
+
+/// Collect the identifiers passed as call arguments, so a function handed over
+/// as a value (`and_then(DeferredOf)`, `map(Parse)`, `spawn(Worker)`) produces a
+/// call edge even though it is not the callee of the expression.
+///
+/// Names that do not resolve to a function of the same file are dropped when
+/// the raw calls are resolved, so this cannot invent cross-symbol edges.
+fn collect_argument_values(call_node: Node, source: &[u8], callees: &mut Vec<String>) {
+    let mut cursor = call_node.walk();
+    for child in call_node.children(&mut cursor) {
+        if !child.kind().contains("argument") {
+            continue;
+        }
+        let mut inner = child.walk();
+        for argument in child.children(&mut inner) {
+            collect_identifier_leaves(argument, source, 2, callees);
+        }
+    }
+}
+
+fn collect_identifier_leaves(node: Node, source: &[u8], depth: usize, callees: &mut Vec<String>) {
+    if depth == 0 {
+        return;
+    }
+    if node.kind() == "identifier" {
+        callees.push(node_text(node, source));
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_identifier_leaves(child, source, depth - 1, callees);
     }
 }
 

@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use graphify_core::confidence::Confidence;
-use graphify_core::model::{ExtractionResult, GraphEdge, NodeType};
+use graphify_core::model::{ExtractionResult, GraphEdge, GraphNode, NodeType};
 use rayon::prelude::*;
 use tracing::{debug, info, warn};
 
@@ -170,9 +170,7 @@ pub fn extract(paths: &[PathBuf]) -> ExtractionResult {
 
     resolve_python_imports(&mut combined);
 
-    resolve_cross_file_imports(&mut combined);
-
-    resolve_cross_file_calls(&mut combined);
+    resolve_cross_file_links(&mut combined);
 
     info!(
         "extraction complete: {} nodes, {} edges",
@@ -407,6 +405,18 @@ fn resolve_cross_file_imports(result: &mut ExtractionResult) {
             continue;
         }
 
+        // Only an import that names its symbols can be resolved precisely;
+        // matching every local entity against every imported label links
+        // unrelated methods that happen to share a name. Rust always names
+        // its symbols (`use path::{A, B}`), so it keeps the precise path only;
+        // languages whose imports name a package keep the label heuristic.
+        let names_symbols = edge
+            .extra
+            .get("imported_symbols")
+            .and_then(|value| value.as_array());
+        let label_heuristic = ext != "rs";
+        const MAX_PACKAGE_EDGES: usize = 50;
+
         let local_entities = match source_file_entities.get(source_file) {
             Some(ids) => ids,
             None => continue,
@@ -414,22 +424,24 @@ fn resolve_cross_file_imports(result: &mut ExtractionResult) {
 
         let target_by_label: HashMap<&str, &String> = target_entities
             .iter()
-            .filter_map(|(lbl, id, _)| {
-                if !lbl.is_empty() {
-                    Some((lbl.as_str(), id))
-                } else {
+            .filter_map(|(label, id, _)| {
+                if label.is_empty() {
                     None
+                } else {
+                    Some((label.as_str(), id))
                 }
             })
             .collect();
 
         for local_id in local_entities {
             let local_label = match id_to_label.get(local_id) {
-                Some(l) => l,
+                Some(label) => label,
                 None => continue,
             };
 
-            if let Some(&target_id) = target_by_label.get(local_label.as_str()) {
+            if label_heuristic
+                && let Some(&target_id) = target_by_label.get(local_label.as_str())
+            {
                 if local_id == target_id {
                     continue;
                 }
@@ -453,72 +465,60 @@ fn resolve_cross_file_imports(result: &mut ExtractionResult) {
                 continue;
             }
 
-            // If the edge carries imported_symbols, use them for precise matching
-            // against target entity labels instead of falling back to all entities.
-            if let Some(symbols) = edge
-                .extra
-                .get("imported_symbols")
-                .and_then(|v| v.as_array())
-            {
-                let edges_before = new_edges.len();
-                for sym in symbols {
-                    let sym_str = sym.as_str().unwrap_or("");
-                    for (lbl, target_id, _nt) in &target_entities {
-                        if lbl == sym_str {
-                            if local_id == target_id {
-                                continue;
-                            }
-                            let key = (local_id.clone(), target_id.clone());
-                            if seen.contains(&key) {
-                                continue;
-                            }
-                            seen.insert(key);
-                            new_edges.push(GraphEdge {
-                                source: local_id.clone(),
-                                target: target_id.clone(),
-                                relation: "uses".to_string(),
-                                confidence: Confidence::Inferred,
-                                confidence_score: 0.85,
-                                source_file: source_file.clone(),
-                                source_location: None,
-                                weight: 0.85,
-                                provenance: Some("cross-file:import-resolve".to_string()),
-                                extra: HashMap::new(),
-                            });
+            let Some(symbols) = names_symbols else {
+                if label_heuristic {
+                    for (_, target_id, _) in target_entities.iter().take(MAX_PACKAGE_EDGES) {
+                        if local_id == target_id {
+                            continue;
                         }
+                        let key = (local_id.clone(), target_id.clone());
+                        if !seen.insert(key) {
+                            continue;
+                        }
+                        new_edges.push(GraphEdge {
+                            source: local_id.clone(),
+                            target: target_id.clone(),
+                            relation: "uses".to_string(),
+                            confidence: Confidence::Inferred,
+                            confidence_score: 0.8,
+                            source_file: source_file.clone(),
+                            source_location: None,
+                            weight: 0.8,
+                            provenance: Some("cross-file:import-resolve:package".to_string()),
+                            extra: HashMap::new(),
+                        });
                     }
                 }
-                if new_edges.len() > edges_before {
-                    continue; // skip the all-entities fallback
-                }
+                continue;
+            };
+            if !label_heuristic {
+                continue;
             }
-
-            const MAX_FALLBACK_EDGES: usize = 50;
-            let mut fallback_count = 0;
-            for (_, target_id, _) in &target_entities {
-                if local_id == target_id {
-                    continue;
-                }
-                let key = (local_id.clone(), target_id.clone());
-                if seen.contains(&key) {
-                    continue;
-                }
-                seen.insert(key);
-                new_edges.push(GraphEdge {
-                    source: local_id.clone(),
-                    target: target_id.clone(),
-                    relation: "uses".to_string(),
-                    confidence: Confidence::Inferred,
-                    confidence_score: 0.8,
-                    source_file: source_file.clone(),
-                    source_location: None,
-                    weight: 0.8,
-                    provenance: Some("cross-file:import-resolve:fallback".to_string()),
-                    extra: Default::default(),
-                });
-                fallback_count += 1;
-                if fallback_count >= MAX_FALLBACK_EDGES {
-                    break;
+            for sym in symbols {
+                let sym_str = sym.as_str().unwrap_or("");
+                for (lbl, target_id, _nt) in &target_entities {
+                    if lbl == sym_str {
+                        if local_id == target_id {
+                            continue;
+                        }
+                        let key = (local_id.clone(), target_id.clone());
+                        if seen.contains(&key) {
+                            continue;
+                        }
+                        seen.insert(key);
+                        new_edges.push(GraphEdge {
+                            source: local_id.clone(),
+                            target: target_id.clone(),
+                            relation: "uses".to_string(),
+                            confidence: Confidence::Inferred,
+                            confidence_score: 0.85,
+                            source_file: source_file.clone(),
+                            source_location: None,
+                            weight: 0.85,
+                            provenance: Some("cross-file:import-resolve".to_string()),
+                            extra: HashMap::new(),
+                        });
+                    }
                 }
             }
         }
@@ -534,11 +534,264 @@ fn resolve_cross_file_imports(result: &mut ExtractionResult) {
     result.edges.extend(new_edges);
 }
 
-/// Derive cross-file "calls" edges from "uses" edges created by import resolution.
+/// Resolve the cross-file relationships of a merged extraction result.
 ///
-/// If function A in file X uses entity B from file Y (via import resolution),
-/// it likely also calls B. This piggybacks on the existing "uses" logic rather
-/// than re-implementing import matching.
+/// Call this once on the result of every file: the import, symbol and call
+/// resolvers all need the whole workspace in front of them. Extracting file by
+/// file and merging afterwards is fine as long as this runs on the merge.
+pub fn resolve_cross_file_links(result: &mut ExtractionResult) {
+    resolve_cross_file_imports(result);
+    resolve_cross_file_symbols(result);
+    resolve_cross_file_calls(result);
+}
+
+/// Resolve `imports` edges into entity-level `uses` edges by symbol name.
+///
+/// An import label names either a module path or the symbols it brings in. A
+/// symbol the workspace defines exactly once is linked from the importing file,
+/// which is what turns a pile of per-file graphs into one code graph. When the
+/// name is defined several times, the imported module path decides.
+fn resolve_cross_file_symbols(result: &mut ExtractionResult) {
+    let mut by_label: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut by_module: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+    let mut id_to_label: HashMap<String, String> = HashMap::new();
+    let mut id_to_file: HashMap<String, String> = HashMap::new();
+
+    for node in &result.nodes {
+        id_to_label.insert(node.id.clone(), node.label.clone());
+        id_to_file.insert(node.id.clone(), node.source_file.clone());
+        if !is_symbol(node) {
+            continue;
+        }
+        let name = symbol_name(&node.label);
+        if name.len() >= 3 {
+            by_label
+                .entry(name.clone())
+                .or_default()
+                .push((node.id.clone(), node.source_file.clone()));
+        }
+        for key in module_keys(&node.source_file) {
+            by_module.entry(key).or_default().push((
+                node.id.clone(),
+                name.clone(),
+                node.source_file.clone(),
+            ));
+        }
+    }
+
+    let mut new_edges: Vec<GraphEdge> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    for edge in &result.edges {
+        if edge.relation != "imports" {
+            continue;
+        }
+        let Some(import_label) = id_to_label.get(&edge.target) else {
+            continue;
+        };
+        let importing_file = &edge.source_file;
+        for target_id in resolve_import_symbols(import_label, &by_label, &by_module) {
+            if id_to_file.get(&target_id) == Some(importing_file) {
+                continue;
+            }
+            let key = (edge.source.clone(), target_id.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            new_edges.push(GraphEdge {
+                source: edge.source.clone(),
+                target: target_id,
+                relation: "uses".to_string(),
+                confidence: Confidence::Inferred,
+                confidence_score: 0.75,
+                source_file: importing_file.clone(),
+                source_location: None,
+                weight: 0.75,
+                provenance: Some("cross-file:symbol-resolve".to_string()),
+                extra: HashMap::new(),
+            });
+        }
+    }
+
+    if !new_edges.is_empty() {
+        debug!(
+            "cross-file symbol resolution: created {} inferred uses edges",
+            new_edges.len()
+        );
+    }
+    result.edges.extend(new_edges);
+}
+
+/// True for nodes a file can import: types, functions, constants.
+fn is_symbol(node: &GraphNode) -> bool {
+    matches!(
+        node.node_type,
+        NodeType::Function
+            | NodeType::Method
+            | NodeType::Struct
+            | NodeType::Enum
+            | NodeType::Trait
+            | NodeType::Interface
+            | NodeType::Class
+            | NodeType::Constant
+    )
+}
+
+/// Symbol name as written in an import list: label without its call parens.
+fn symbol_name(label: &str) -> String {
+    label
+        .trim_end_matches("()")
+        .trim_start_matches('.')
+        .to_string()
+}
+
+/// Rust module paths a source file answers to, longest first.
+fn module_keys(source_file: &str) -> Vec<String> {
+    let parts: Vec<&str> = source_file.split('/').collect();
+    let start = parts
+        .iter()
+        .rposition(|part| *part == "src")
+        .map_or(0, |index| index + 1);
+    let mut dirs: Vec<&str> = parts[start..parts.len().saturating_sub(1)].to_vec();
+    let stem = parts
+        .last()
+        .map(|file| file.split('.').next().unwrap_or(""))
+        .unwrap_or("");
+    let is_root_file = matches!(stem, "mod" | "lib" | "main");
+
+    let mut keys: Vec<String> = Vec::new();
+    if !dirs.is_empty() {
+        keys.push(dirs.join("::"));
+    }
+    if !is_root_file {
+        let file_key = if dirs.is_empty() {
+            stem.to_string()
+        } else {
+            format!("{}::{stem}", dirs.join("::"))
+        };
+        keys.push(file_key);
+        dirs.push(stem);
+    }
+    for index in 1..dirs.len() {
+        keys.push(dirs[index..].join("::"));
+    }
+    keys
+}
+
+/// Resolve one import label to the symbol ids it names.
+fn resolve_import_symbols(
+    import_label: &str,
+    by_label: &HashMap<String, Vec<(String, String)>>,
+    by_module: &HashMap<String, Vec<(String, String, String)>>,
+) -> Vec<String> {
+    let (module_segments, names) = split_import(import_label);
+    let mut resolved: Vec<String> = Vec::new();
+
+    for name in &names {
+        let from_module = resolve_in_module(&module_segments, name, by_module);
+        if !from_module.is_empty() {
+            resolved.extend(from_module);
+            continue;
+        }
+        if let Some(candidates) = by_label.get(name) {
+            let same_file = candidates
+                .iter()
+                .all(|(_, file)| *file == candidates[0].1);
+            if candidates.len() == 1 || same_file {
+                resolved.extend(candidates.iter().map(|(id, _)| id.clone()));
+            }
+        }
+    }
+    resolved.truncate(8);
+    resolved
+}
+
+/// Import path split into its module part and the names it brings in.
+fn split_import(import_label: &str) -> (Vec<String>, Vec<String>) {
+    let label = import_label
+        .trim()
+        .trim_start_matches("pub(crate) ")
+        .trim_start_matches("pub ")
+        .trim_start_matches("use ")
+        .trim_start_matches("pub use ")
+        .trim();
+    let label = label.split(" as ").next().unwrap_or(label);
+
+    let (base, names) = match label.find('{') {
+        Some(index) => {
+            let base = label[..index].trim_end_matches("::").trim_end_matches(':');
+            let inner = label[index..]
+                .trim_start_matches('{')
+                .trim_end_matches('}')
+                .trim_end_matches(';');
+            let names = inner
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && *name != "self" && *name != "*")
+                .map(|name| name.split(" as ").next().unwrap_or(name).trim().to_string())
+                .collect();
+            (base.to_string(), names)
+        }
+        None => {
+            let cleaned = label.trim_end_matches(';').trim();
+            let mut segments: Vec<&str> = cleaned.split("::").collect();
+            let name = segments.pop().unwrap_or("").trim().to_string();
+            (segments.join("::"), vec![name])
+        }
+    };
+
+    let module: Vec<String> = base
+        .split("::")
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .filter(|segment| !matches!(*segment, "crate" | "self" | "super"))
+        .map(str::to_string)
+        .collect();
+    let names = names
+        .into_iter()
+        .filter(|name| name.len() >= 3 && !is_common_name(name))
+        .collect();
+    (module, names)
+}
+
+/// Symbols defined by `name` in the module the import path points at.
+fn resolve_in_module(
+    module_segments: &[String],
+    name: &str,
+    by_module: &HashMap<String, Vec<(String, String, String)>>,
+) -> Vec<String> {
+    for start in 0..module_segments.len() {
+        let key = module_segments[start..].join("::");
+        if let Some(entities) = by_module.get(&key) {
+            let found: Vec<String> = entities
+                .iter()
+                .filter(|(_, label, _)| label == name)
+                .map(|(id, _, _)| id.clone())
+                .collect();
+            if !found.is_empty() {
+                return found;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Names every Rust file imports, where a match says nothing about intent.
+fn is_common_name(name: &str) -> bool {
+    const COMMON: &[&str] = &[
+        "self", "super", "crate", "new", "default", "from", "into", "try_from", "try_into",
+        "clone", "copy", "drop", "fmt", "hash", "eq", "cmp", "iter", "next", "len", "is_empty",
+        "insert", "remove", "push", "pop", "get", "set", "String", "Vec", "Option", "Result",
+        "Box", "Arc", "Rc", "Cell", "RefCell", "Mutex", "RwLock", "HashMap", "HashSet",
+        "BTreeMap", "BTreeSet", "VecDeque", "Path", "PathBuf", "Duration", "Instant", "Error",
+        "Iterator", "IntoIterator", "Clone", "Debug", "Display", "PartialEq", "Eq", "Hash",
+        "Ord", "PartialOrd", "Send", "Sync", "Default", "Fn", "FnMut", "FnOnce", "Some", "None",
+        "Ok", "Err", "True", "False", "Any", "TypeId", "Cow", "OsStr", "OsString",
+    ];
+    COMMON.contains(&name)
+}
+
+/// Derive cross-file "calls" edges from "uses" edges created by import resolution.
 fn resolve_cross_file_calls(result: &mut ExtractionResult) {
     let callable_ids: HashSet<String> = result
         .nodes

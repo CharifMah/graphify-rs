@@ -112,6 +112,23 @@ pub fn dfs(
     (visited_vec, edges)
 }
 
+pub fn pick_seeds(graph: &KnowledgeGraph, scored: &[(f64, String)], max_seeds: usize) -> Vec<String> {
+    let mut files: HashSet<&str> = HashSet::new();
+    let mut seeds: Vec<String> = Vec::new();
+    for (_, node_id) in scored {
+        let Some(node) = graph.get_node(node_id) else {
+            continue;
+        };
+        if files.insert(node.source_file.as_str()) {
+            seeds.push(node_id.clone());
+            if seeds.len() >= max_seeds {
+                break;
+            }
+        }
+    }
+    seeds
+}
+
 /// Convert a subgraph (set of nodes and edges) to a text representation
 /// suitable for LLM context windows.
 ///
@@ -315,15 +332,20 @@ fn architecture_level_summary(graph: &KnowledgeGraph, token_budget: usize) -> St
         dir_nodes.len()
     ));
 
+    let packages_budget = char_budget * 2 / 5;
     output.push_str("## Packages\n\n");
     let mut sorted_dirs: Vec<_> = dir_nodes.iter().collect();
     sorted_dirs.sort_by_key(|(_, nodes)| std::cmp::Reverse(nodes.len()));
+    let mut packages_truncated = false;
     for (dir, nodes) in sorted_dirs.iter().take(30) {
-        if output.len() >= char_budget {
-            output.push_str("\n... (truncated)\n");
+        if output.len() >= packages_budget {
+            packages_truncated = true;
             break;
         }
         output.push_str(&format!("- **{}** ({} entities)\n", dir, nodes.len()));
+    }
+    if packages_truncated {
+        output.push_str("- ... (packages truncated)\n");
     }
 
     output.push_str("\n## Dependencies\n\n");
@@ -336,6 +358,13 @@ fn architecture_level_summary(graph: &KnowledgeGraph, token_budget: usize) -> St
             *dir_edges.entry(key).or_default() += 1;
         }
     }
+    tracing::debug!(
+        dirs = dir_nodes.len(),
+        mapped = node_dir.len(),
+        pairs = dir_edges.len(),
+        edges = graph.edge_count(),
+        "architecture summary"
+    );
     let mut sorted_deps: Vec<_> = dir_edges.into_iter().collect();
     sorted_deps.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     for ((d1, d2), count) in sorted_deps.iter().take(20) {
@@ -360,10 +389,18 @@ pub fn graph_stats(graph: &KnowledgeGraph) -> HashMap<String, Value> {
     let mut stats = HashMap::new();
     stats.insert("node_count".to_string(), Value::from(graph.node_count()));
     stats.insert("edge_count".to_string(), Value::from(graph.edge_count()));
-    stats.insert(
-        "community_count".to_string(),
-        Value::from(graph.communities.len()),
-    );
+
+    let carried: std::collections::HashSet<usize> = graph
+        .nodes()
+        .into_iter()
+        .filter_map(|node| node.community)
+        .collect();
+    let community_count = if graph.communities.is_empty() {
+        carried.len()
+    } else {
+        graph.communities.len()
+    };
+    stats.insert("community_count".to_string(), Value::from(community_count));
 
     let node_ids = graph.node_ids();
     if !node_ids.is_empty() {
@@ -598,6 +635,92 @@ mod tests {
         g.add_edge(make_edge("user", "db")).unwrap();
         g.add_edge(make_edge("user", "cache")).unwrap();
         g
+    }
+
+    #[test]
+    #[ignore = "reads a real graph from GRAPHIFY_PROBE_GRAPH"]
+    fn real_graph_has_resolvable_edge_endpoints() {
+        let path = std::env::var("GRAPHIFY_PROBE_GRAPH").expect("GRAPHIFY_PROBE_GRAPH");
+        let graph = load_graph(std::path::Path::new(&path)).expect("graph loads");
+        let endpoints = graph.edges_with_endpoints();
+        let total = endpoints.len();
+        let missing = endpoints
+            .iter()
+            .filter(|(src, tgt, _)| {
+                graph.get_node(src).is_none() || graph.get_node(tgt).is_none()
+            })
+            .count();
+        println!(
+            "nodes={} edges={} endpoints={} missing={}",
+            graph.node_count(),
+            graph.edge_count(),
+            total,
+            missing
+        );
+
+        let mut dir_nodes: std::collections::HashMap<String, Vec<&str>> =
+            std::collections::HashMap::new();
+        for node in graph.nodes() {
+            let dir = std::path::Path::new(&node.source_file)
+                .parent()
+                .and_then(|p| p.to_str())
+                .unwrap_or(".")
+                .to_string();
+            dir_nodes.entry(dir).or_default().push(&node.id);
+        }
+        let mut node_dir: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for (dir, nodes) in &dir_nodes {
+            for &nid in nodes {
+                node_dir.insert(nid, dir.as_str());
+            }
+        }
+        let unmapped = endpoints
+            .iter()
+            .filter(|(src, tgt, _)| !node_dir.contains_key(src) || !node_dir.contains_key(tgt))
+            .count();
+        println!(
+            "dirs={} mapped_ids={} unmapped_endpoints={}",
+            dir_nodes.len(),
+            node_dir.len(),
+            unmapped
+        );
+        assert!(total > 0, "edges_with_endpoints returned nothing");
+        assert_eq!(missing, 0, "{missing} edges point at unknown node ids");
+    }
+
+    #[test]
+    fn architecture_summary_lists_cross_directory_edges() {
+        let mut g = KnowledgeGraph::new();
+        let mut alpha = make_node("alpha_fn", "Alpha");
+        alpha.source_file = "crates/a/src/x.rs".into();
+        let mut beta = make_node("beta_fn", "Beta");
+        beta.source_file = "crates/b/src/y.rs".into();
+        g.add_node(alpha).unwrap();
+        g.add_node(beta).unwrap();
+        g.add_edge(make_edge("alpha_fn", "beta_fn")).unwrap();
+
+        let summary = smart_summary(&g, &HashMap::new(), SummaryLevel::Architecture, 4000);
+        assert!(
+            summary.contains("→"),
+            "the dependencies block must list cross-directory edges, got:\n{summary}"
+        );
+    }
+
+    #[test]
+    fn graph_stats_counts_communities_carried_by_nodes() {
+        let mut g = KnowledgeGraph::new();
+        let mut first = make_node("a", "A");
+        first.community = Some(7);
+        let mut second = make_node("b", "B");
+        second.community = Some(7);
+        let mut third = make_node("c", "C");
+        third.community = Some(9);
+        g.add_node(first).unwrap();
+        g.add_node(second).unwrap();
+        g.add_node(third).unwrap();
+
+        let stats = graph_stats(&g);
+        assert_eq!(stats["community_count"], Value::from(2));
     }
 
     #[test]

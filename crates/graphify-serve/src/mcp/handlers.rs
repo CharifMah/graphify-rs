@@ -6,7 +6,7 @@ use graphify_core::graph::KnowledgeGraph;
 use serde_json::{Value, json};
 
 use crate::search::SearchIndex;
-use crate::{bfs, graph_stats, subgraph_to_text};
+use crate::{bfs, graph_stats, pick_seeds, subgraph_to_text};
 
 pub(crate) fn tool_result_text(text: &str) -> Value {
     json!({
@@ -60,15 +60,37 @@ pub(crate) fn handle_query_graph(
         return tool_result_text("No matching nodes found for the given question.");
     }
 
-    let start: Vec<String> = scored.iter().take(5).map(|(_, id)| id.clone()).collect();
+    let start = pick_seeds(graph, &scored, 5);
     let (nodes, edges) = bfs(graph, &start, 2);
-    let text = subgraph_to_text(graph, &nodes, &edges, budget);
+
+    let rank: HashMap<&str, f64> = scored
+        .iter()
+        .map(|(score, id)| (id.as_str(), *score))
+        .collect();
+    let shown: std::collections::HashSet<&str> = nodes
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !id.contains("_import_"))
+        .collect();
+    let mut ordered: Vec<String> = shown.iter().map(|id| (*id).to_string()).collect();
+    ordered.sort_by(|a, b| {
+        let ra = rank.get(a.as_str()).copied().unwrap_or(0.0);
+        let rb = rank.get(b.as_str()).copied().unwrap_or(0.0);
+        rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let kept: Vec<(String, String)> = edges
+        .iter()
+        .filter(|(src, tgt)| shown.contains(src.as_str()) && shown.contains(tgt.as_str()))
+        .cloned()
+        .collect();
+    let text = subgraph_to_text(graph, &ordered, &kept, budget);
 
     tool_result_text(&text)
 }
 
 pub(crate) fn handle_get_node(graph: &KnowledgeGraph, args: &Value) -> Value {
     let node_id = args["node_id"].as_str().unwrap_or("");
+    let limit = args["limit"].as_u64().unwrap_or(40) as usize;
     if node_id.is_empty() {
         return tool_result_error("Missing required parameter: node_id");
     }
@@ -76,6 +98,8 @@ pub(crate) fn handle_get_node(graph: &KnowledgeGraph, args: &Value) -> Value {
     match graph.get_node(node_id) {
         Some(node) => {
             let neighbors = graph.neighbor_ids(node_id);
+            let total = neighbors.len();
+            let shown: Vec<String> = neighbors.into_iter().take(limit).collect();
             let degree = graph.degree(node_id);
             let result = json!({
                 "id": node.id,
@@ -85,7 +109,9 @@ pub(crate) fn handle_get_node(graph: &KnowledgeGraph, args: &Value) -> Value {
                 "source_location": node.source_location,
                 "community": node.community,
                 "degree": degree,
-                "neighbors": neighbors,
+                "neighbor_total": total,
+                "neighbors_truncated": total > shown.len(),
+                "neighbors": shown,
             });
             tool_result_json(&result)
         }
@@ -493,11 +519,26 @@ pub(crate) fn handle_explore(graph: &KnowledgeGraph, index: &SearchIndex, args: 
         return tool_result_text("No matching nodes found for the given task.");
     }
 
-    let seeds: Vec<String> = scored.iter().take(5).map(|(_, id)| id.clone()).collect();
+    let seeds = pick_seeds(graph, &scored, 5);
     let (nodes, edges) = bfs(graph, &seeds, depth);
 
+    let rank: HashMap<&str, f64> = scored
+        .iter()
+        .map(|(score, id)| (id.as_str(), *score))
+        .collect();
+    let mut ordered: Vec<&String> = nodes
+        .iter()
+        .filter(|id| !id.contains("_import_"))
+        .collect();
+    ordered.sort_by(|a, b| {
+        let ra = rank.get(a.as_str()).copied().unwrap_or(0.0);
+        let rb = rank.get(b.as_str()).copied().unwrap_or(0.0);
+        rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let total_symbols = ordered.len();
+
     let mut file_groups: HashMap<String, Vec<Value>> = HashMap::new();
-    for node_id in &nodes {
+    for node_id in ordered {
         if let Some(node) = graph.get_node(node_id) {
             file_groups
                 .entry(node.source_file.clone())
@@ -524,11 +565,12 @@ pub(crate) fn handle_explore(graph: &KnowledgeGraph, index: &SearchIndex, args: 
         if used >= char_budget {
             break;
         }
+        let kept: Vec<Value> = symbols.iter().take(30).cloned().collect();
         files_output.push(json!({
             "file": file_path,
-            "symbols": symbols,
+            "symbols": kept,
         }));
-        used += file_path.len() + symbols.len() * 100;
+        used += file_path.len() + kept.len() * 100;
     }
 
     // Limit relation_map to remaining budget
@@ -562,7 +604,7 @@ pub(crate) fn handle_explore(graph: &KnowledgeGraph, index: &SearchIndex, args: 
         "task": task,
         "seed_nodes": seed_labels,
         "files_explored": files_output.len(),
-        "total_symbols": nodes.len(),
+        "total_symbols": total_symbols,
         "relationships": relation_map.len(),
         "files": files_output,
         "relationships_map": relation_map,

@@ -14,6 +14,10 @@ use tracing::debug;
 /// Default cache directory relative to the working directory.
 const CACHE_DIR: &str = "graphify-rs-out/cache";
 
+/// Bumped whenever extraction semantics change, so an upgraded binary never
+/// reuses results produced by an older extractor.
+pub const CACHE_SCHEMA: u32 = 4;
+
 /// Errors from the cache layer.
 #[derive(Debug, Error)]
 pub enum CacheError {
@@ -40,11 +44,12 @@ pub fn content_hash(data: &[u8]) -> String {
 
 /// Build a cache filename from a file path relative to `root`.
 ///
-/// The key is `{sha256}.json` where the hash is computed over the file content,
-/// so any change in content naturally invalidates the cache entry.
+/// The key is `{sha256}-v{schema}.json` where the hash is computed over the
+/// file content, so any change in content naturally invalidates the cache
+/// entry, and the schema invalidates everything on an extractor upgrade.
 fn cache_key(path: &Path, _root: &Path) -> String {
     let hash = file_hash(path).unwrap_or_default();
-    format!("{hash}.json")
+    format!("{hash}-v{CACHE_SCHEMA}.json")
 }
 
 /// Load a cached extraction result for `path`, returning `None` on cache miss.

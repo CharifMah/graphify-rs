@@ -146,7 +146,15 @@ fn step_detect(
             output_dir.display()
         )
     })?;
-    let index_path = output_dir.join(graphify_detect::changeindex::CHANGEINDEX_NAME);
+    // The change index is tied to the extractor generation: an upgraded binary
+    // must not trust an index built by another extractor, or the graph silently
+    // keeps results produced by the previous version.
+    let index_name = format!(
+        "changeindex-{}-v{}.json",
+        env!("CARGO_PKG_VERSION"),
+        graphify_cache::CACHE_SCHEMA
+    );
+    let index_path = output_dir.join(index_name);
     let (detection, changed) = graphify_detect::detect_fast(root, &index_path);
     let n_code = detection
         .files
@@ -271,6 +279,12 @@ fn step_extract_ast(
         ast_result.nodes.extend(partial.nodes);
         ast_result.edges.extend(partial.edges);
         ast_result.hyperedges.extend(partial.hyperedges);
+    }
+
+    // Files are extracted one by one, so imports only become links once the
+    // whole workspace is in front of the resolvers.
+    if !ast_result.nodes.is_empty() {
+        graphify_extract::resolve_cross_file_links(&mut ast_result);
     }
 
     if let Some(pb) = pb {

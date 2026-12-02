@@ -2,6 +2,35 @@ use super::*;
 use graphify_core::model::{GraphEdge, GraphNode};
 
 #[test]
+fn treesitter_rust_records_a_function_passed_as_value() {
+    let source = br#"
+fn DeferredOf(pBuffer: &[u8]) -> Option<u32> {
+    None
+}
+
+fn Resolve(pGate: &mut u32) -> Option<u32> {
+    Some(1).and_then(DeferredOf)
+}
+"#;
+    let result = treesitter::try_extract(std::path::Path::new("x.rs"), source, "rust")
+        .expect("rust is tree-sitter backed");
+
+    assert!(
+        result.edges.iter().any(|edge| {
+            edge.relation == "calls"
+                && edge.source.to_lowercase().contains("resolve")
+                && edge.target.to_lowercase().contains("deferredof")
+        }),
+        "a function handed to and_then is a call, got {:?}",
+        result
+            .edges
+            .iter()
+            .map(|edge| (edge.source.as_str(), edge.target.as_str()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn vue_extract_script_js() {
     let sfc = b"<template><div/></template>\n<script>\nexport default {}\n</script>\n<style/>";
     let (cleaned, lang) = vue_extract_script(sfc);
@@ -229,8 +258,70 @@ fn go_cross_file_creates_uses_edges() {
 }
 
 #[test]
+fn rust_symbol_import_links_the_importing_file() {
+    let mut result = ExtractionResult {
+        nodes: vec![
+            make_test_node(
+                "file_passes",
+                "Passes",
+                "crates/jeu/genesia-rendu/src/nanite/Rendering/Passes.rs",
+                NodeType::File,
+            ),
+            make_test_node(
+                "resolve_deferred",
+                "ResolveDeferred()",
+                "crates/jeu/genesia-rendu/src/nanite/Rendering/Passes.rs",
+                NodeType::Function,
+            ),
+            make_test_node(
+                "file_scene",
+                "scene",
+                "crates/jeu/genesia-jeu/src/scene.rs",
+                NodeType::File,
+            ),
+            make_test_node(
+                "import_passes",
+                "genesia_rendu::nanite::Rendering::{ResolveDeferred}",
+                "crates/jeu/genesia-jeu/src/scene.rs",
+                NodeType::Module,
+            ),
+        ],
+        edges: vec![
+            make_test_edge(
+                "file_passes",
+                "resolve_deferred",
+                "defines",
+                "crates/jeu/genesia-rendu/src/nanite/Rendering/Passes.rs",
+            ),
+            make_test_edge(
+                "file_scene",
+                "import_passes",
+                "imports",
+                "crates/jeu/genesia-jeu/src/scene.rs",
+            ),
+        ],
+        hyperedges: vec![],
+    };
+
+    resolve_cross_file_symbols(&mut result);
+
+    let uses_edges: Vec<_> = result
+        .edges
+        .iter()
+        .filter(|e| e.relation == "uses")
+        .collect();
+    assert_eq!(uses_edges.len(), 1, "one import, one symbol, one edge");
+    assert_eq!(uses_edges[0].source, "file_scene");
+    assert_eq!(uses_edges[0].target, "resolve_deferred");
+    assert_eq!(
+        uses_edges[0].provenance.as_deref(),
+        Some("cross-file:symbol-resolve")
+    );
+}
+
+#[test]
 fn rust_cross_file_creates_uses_edges() {
-    // File: src/main.rs defines App, imports "crate::model"
+    // File: src/main.rs imports crate::model::{Config, Database}
     // File: src/model.rs defines Config, Database
     let mut result = ExtractionResult {
         nodes: vec![
@@ -238,7 +329,7 @@ fn rust_cross_file_creates_uses_edges() {
             make_test_node("app", "App", "src/main.rs", NodeType::Struct),
             make_test_node(
                 "import_model",
-                "crate::model",
+                "crate::model::{Config, Database}",
                 "src/main.rs",
                 NodeType::Module,
             ),
@@ -255,7 +346,7 @@ fn rust_cross_file_creates_uses_edges() {
         hyperedges: vec![],
     };
 
-    resolve_cross_file_imports(&mut result);
+    resolve_cross_file_symbols(&mut result);
 
     let uses_edges: Vec<_> = result
         .edges
@@ -272,23 +363,54 @@ fn rust_cross_file_creates_uses_edges() {
     assert!(
         uses_edges
             .iter()
-            .any(|e| e.source == "app" && e.target == "config")
+            .any(|e| e.source == "file_main" && e.target == "config")
     );
     assert!(
         uses_edges
             .iter()
-            .any(|e| e.source == "app" && e.target == "database")
+            .any(|e| e.source == "file_main" && e.target == "database")
     );
 
     for edge in &uses_edges {
         assert_eq!(edge.confidence, Confidence::Inferred);
-        assert!((edge.weight - 0.8).abs() < f64::EPSILON);
+        assert!((edge.weight - 0.75).abs() < f64::EPSILON);
     }
 }
 
 #[test]
+fn rust_import_without_symbols_creates_no_uses_edge() {
+    let mut result = ExtractionResult {
+        nodes: vec![
+            make_test_node("file_main", "main", "src/main.rs", NodeType::File),
+            make_test_node("app", "App", "src/main.rs", NodeType::Struct),
+            make_test_node(
+                "import_model",
+                "crate::model",
+                "src/main.rs",
+                NodeType::Module,
+            ),
+            make_test_node("file_model", "model", "src/model.rs", NodeType::File),
+            make_test_node("config", "Config", "src/model.rs", NodeType::Struct),
+        ],
+        edges: vec![
+            make_test_edge("file_main", "app", "defines", "src/main.rs"),
+            make_test_edge("file_main", "import_model", "imports", "src/main.rs"),
+            make_test_edge("file_model", "config", "defines", "src/model.rs"),
+        ],
+        hyperedges: vec![],
+    };
+
+    resolve_cross_file_imports(&mut result);
+
+    assert!(
+        !result.edges.iter().any(|e| e.relation == "uses"),
+        "a bare module import names no symbol, so it links nothing"
+    );
+}
+
+#[test]
 fn rust_cross_file_resolves_specific_type() {
-    // `use crate::model::Config` should prefer Config over all entities in model
+    // `use crate::model::Config` names Config, so only Config is linked
     let mut result = ExtractionResult {
         nodes: vec![
             make_test_node("file_main", "main", "src/main.rs", NodeType::File),
@@ -312,7 +434,7 @@ fn rust_cross_file_resolves_specific_type() {
         hyperedges: vec![],
     };
 
-    resolve_cross_file_imports(&mut result);
+    resolve_cross_file_symbols(&mut result);
 
     let uses_edges: Vec<_> = result
         .edges
@@ -326,7 +448,7 @@ fn rust_cross_file_resolves_specific_type() {
         "expected 1 uses edge, got {}",
         uses_edges.len()
     );
-    assert_eq!(uses_edges[0].source, "app");
+    assert_eq!(uses_edges[0].source, "file_main");
     assert_eq!(uses_edges[0].target, "config");
 }
 
@@ -1058,5 +1180,48 @@ fn cross_file_calls_no_edges_without_uses() {
     assert!(
         calls_edges.is_empty(),
         "should not create calls edges without uses edges"
+    );
+}
+
+#[test]
+fn infer_calls_sees_a_function_passed_as_value() {
+    let lines = vec![
+        "fn DeferredOf(pBuffer: &Buffer) -> Option<u32> {",
+        "    None",
+        "}",
+        "fn Resolve(pGate: &mut Gate) -> Option<u32> {",
+        "    pGate._Staging.as_ref().and_then(DeferredOf)",
+        "}",
+    ];
+    let functions = vec![
+        ("DeferredOf".to_string(), "id_deferred".to_string(), 0, 3),
+        ("Resolve".to_string(), "id_resolve".to_string(), 3, 6),
+    ];
+    let edges = ast_extract::infer_calls(&functions, &lines, std::path::Path::new("x.rs"));
+    assert!(
+        edges
+            .iter()
+            .any(|edge| edge.source == "id_resolve" && edge.target == "id_deferred"),
+        "a function passed to and_then is a call, got {edges:?}"
+    );
+}
+
+#[test]
+fn infer_calls_ignores_comments_and_strings() {
+    let lines = vec![
+        "fn Helper() {}",
+        "fn Caller() {",
+        "    // Helper is named here but never called",
+        "    let lLabel = \"Helper\";",
+        "}",
+    ];
+    let functions = vec![
+        ("Helper".to_string(), "id_helper".to_string(), 0, 1),
+        ("Caller".to_string(), "id_caller".to_string(), 1, 5),
+    ];
+    let edges = ast_extract::infer_calls(&functions, &lines, std::path::Path::new("x.rs"));
+    assert!(
+        edges.is_empty(),
+        "names in comments and strings are not calls, got {edges:?}"
     );
 }
