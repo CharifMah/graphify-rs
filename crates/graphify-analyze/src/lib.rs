@@ -8,7 +8,9 @@ use std::collections::{HashMap, HashSet};
 use tracing::debug;
 
 use graphify_core::graph::KnowledgeGraph;
-use graphify_core::model::{BridgeNode, DependencyCycle, GodNode, PageRankNode, Surprise};
+use graphify_core::model::{
+    BridgeNode, DependencyCycle, GodNode, GraphNode, PageRankNode, Surprise,
+};
 
 /// Find the most-connected nodes, excluding file-level hubs and method stubs.
 ///
@@ -359,7 +361,9 @@ pub fn graph_diff(
 /// Find nodes that bridge multiple communities.
 ///
 /// A bridge node has a high ratio of cross-community edges to total edges.
-/// Returns up to `top_n` nodes sorted by bridge ratio descending.
+/// Returns up to `top_n` nodes sorted by bridge ratio descending. The community
+/// list of each bridge is capped at [`MAX_COMMUNITIES_LISTED`], most connected
+/// first, and its full count is reported separately.
 pub fn community_bridges(
     graph: &KnowledgeGraph,
     communities: &HashMap<usize, Vec<String>>,
@@ -383,35 +387,41 @@ pub fn community_bridges(
                 return None;
             }
 
-            let mut touched: HashSet<usize> = HashSet::new();
-            touched.insert(my_comm);
-            let mut cross = 0usize;
+            let mut per_community: HashMap<usize, usize> = HashMap::new();
+            per_community.insert(my_comm, 0);
             for nid in &neighbors {
                 let neighbor_comm = node_to_community
                     .get(nid.as_str())
                     .copied()
                     .unwrap_or(my_comm);
-                if neighbor_comm != my_comm {
-                    cross += 1;
-                    touched.insert(neighbor_comm);
-                }
+                *per_community.entry(neighbor_comm).or_default() += 1;
             }
 
+            let cross: usize = per_community
+                .iter()
+                .filter(|(cid, _)| **cid != my_comm)
+                .map(|(_, edges)| *edges)
+                .sum();
             if cross == 0 {
                 return None;
             }
 
-            let ratio = cross as f64 / total as f64;
-            let mut communities_touched: Vec<usize> = touched.into_iter().collect();
-            communities_touched.sort_unstable();
+            let mut touched: Vec<(usize, usize)> = per_community.into_iter().collect();
+            touched.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let touched_count = touched.len();
 
             Some(BridgeNode {
                 id: id.clone(),
                 label: node.label.clone(),
                 total_edges: total,
                 cross_community_edges: cross,
-                bridge_ratio: ratio,
-                communities_touched,
+                bridge_ratio: cross as f64 / total as f64,
+                communities_touched: touched
+                    .iter()
+                    .take(MAX_COMMUNITIES_LISTED)
+                    .map(|(cid, _)| *cid)
+                    .collect(),
+                communities_touched_count: touched_count,
             })
         })
         .collect();
@@ -424,6 +434,9 @@ pub fn community_bridges(
     bridges.truncate(top_n);
     bridges
 }
+
+/// Communities listed per bridge node; the count stays exact.
+pub const MAX_COMMUNITIES_LISTED: usize = 8;
 
 /// Is this a file-level hub node?
 fn is_file_node(graph: &KnowledgeGraph, node_id: &str) -> bool {
@@ -567,9 +580,17 @@ pub fn pagerank(
 
 /// Detect dependency cycles using Tarjan's algorithm for strongly connected components.
 ///
-/// Only considers directional edges (imports, uses, calls) to find true dependency cycles.
+/// Only considers directional edges (imports, uses, calls). Two classes of false
+/// positives are dropped unless asked for: cycles touching a test module (they do
+/// not exist in a production build) and cycles confined to a single file (Rust
+/// allows mutual recursion inside a module, architectural debt spans files).
 /// Returns cycles sorted by severity (shorter cycles = more severe).
-pub fn detect_cycles(graph: &KnowledgeGraph, max_cycles: usize) -> Vec<DependencyCycle> {
+pub fn detect_cycles(
+    graph: &KnowledgeGraph,
+    max_cycles: usize,
+    include_tests: bool,
+    include_same_file: bool,
+) -> CycleReport {
     let directional = ["imports", "uses", "calls", "includes"];
 
     let ids = graph.node_ids();
@@ -591,39 +612,103 @@ pub fn detect_cycles(graph: &KnowledgeGraph, max_cycles: usize) -> Vec<Dependenc
 
     let sccs = tarjan_scc(&adj, n);
 
-    let mut cycles: Vec<DependencyCycle> = Vec::new();
+    let mut report = CycleReport::default();
+    let scan_limit = max_cycles.saturating_mul(CYCLE_SCAN_FACTOR).max(1);
+    let mut scanned = 0usize;
+
     for scc in &sccs {
-        if scc.len() <= 1 || cycles.len() >= max_cycles {
+        if scc.len() <= 1 || scanned >= scan_limit {
             continue;
         }
 
         let scc_set: HashSet<usize> = scc.iter().copied().collect();
-        if let Some(cycle_indices) = find_cycle_in_scc(&adj, scc, &scc_set) {
-            let nodes: Vec<String> = cycle_indices.iter().map(|&i| ids[i].clone()).collect();
-            let edges: Vec<(String, String)> = cycle_indices
-                .windows(2)
-                .map(|w| (ids[w[0]].clone(), ids[w[1]].clone()))
-                .chain(std::iter::once((
-                    ids[*cycle_indices.last().unwrap()].clone(),
-                    ids[cycle_indices[0]].clone(),
-                )))
-                .collect();
-            let severity = 1.0 / nodes.len() as f64;
-            cycles.push(DependencyCycle {
-                nodes,
-                edges,
-                severity,
-            });
+        let Some(cycle_indices) = find_cycle_in_scc(&adj, scc, &scc_set) else {
+            continue;
+        };
+        scanned += 1;
+
+        let nodes: Vec<String> = cycle_indices.iter().map(|&i| ids[i].clone()).collect();
+        if !include_tests
+            && nodes
+                .iter()
+                .any(|id| graph.get_node(id).is_some_and(is_test_node))
+        {
+            report.skipped_test_cycles += 1;
+            continue;
         }
+        if !include_same_file && shares_one_file(graph, &nodes) {
+            report.skipped_same_file_cycles += 1;
+            continue;
+        }
+
+        let edges: Vec<(String, String)> = cycle_indices
+            .windows(2)
+            .map(|w| (ids[w[0]].clone(), ids[w[1]].clone()))
+            .chain(std::iter::once((
+                ids[*cycle_indices.last().unwrap()].clone(),
+                ids[cycle_indices[0]].clone(),
+            )))
+            .collect();
+        let severity = 1.0 / nodes.len() as f64;
+        report.cycles.push(DependencyCycle {
+            nodes,
+            edges,
+            severity,
+        });
     }
 
-    cycles.sort_by(|a, b| {
+    report.cycles.sort_by(|a, b| {
         b.severity
             .partial_cmp(&a.severity)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    cycles.truncate(max_cycles);
-    cycles
+    report.cycles_found = report.cycles.len();
+    report.cycles.truncate(max_cycles);
+    report
+}
+
+/// Strongly connected components scanned per returned cycle.
+const CYCLE_SCAN_FACTOR: usize = 20;
+
+/// Dependency cycles with the false positives that were set aside.
+#[derive(Debug, Default)]
+pub struct CycleReport {
+    pub cycles: Vec<DependencyCycle>,
+    pub cycles_found: usize,
+    pub skipped_test_cycles: usize,
+    pub skipped_same_file_cycles: usize,
+}
+
+/// Does this node belong to a test module or a test helper file?
+pub(crate) fn is_test_node(node: &GraphNode) -> bool {
+    let path = node.source_file.replace('\\', "/");
+    if path
+        .split('/')
+        .any(|segment| segment == "tests" || segment == "test")
+    {
+        return true;
+    }
+    let file = path.rsplit('/').next().unwrap_or(path.as_str());
+    if file == "tests.rs"
+        || file.starts_with("test_")
+        || file.ends_with("_test.rs")
+        || file.ends_with("_tests.rs")
+    {
+        return true;
+    }
+    node.id.contains("_tests_") || node.id.contains("_test_")
+}
+
+/// Do all these nodes live in the same source file?
+fn shares_one_file(graph: &KnowledgeGraph, node_ids: &[String]) -> bool {
+    let mut files = node_ids
+        .iter()
+        .filter_map(|id| graph.get_node(id))
+        .map(|node| node.source_file.as_str());
+    let Some(first) = files.next() else {
+        return false;
+    };
+    files.all(|file| file == first)
 }
 
 /// Iterative Tarjan's algorithm for finding strongly connected components.
@@ -730,7 +815,7 @@ fn find_cycle_in_scc(
     None
 }
 
-pub mod embedding;
+pub mod similarity;
 pub mod temporal;
 
 #[cfg(test)]

@@ -58,6 +58,8 @@ PROBES = [
     ("get_node", {"node_id": "crates_jeu_genesia_rendu_src_nanite_rendering_passes_rs"}),
     ("smart_summary", {"level": "architecture", "budget": 900}),
     ("detect_cycles", {"max_cycles": 2}),
+    ("find_similar", {"top_n": 5}),
+    ("community_bridges", {"top_n": 3}),
 ]
 
 

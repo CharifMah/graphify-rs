@@ -69,7 +69,7 @@ fn bench_pagerank(c: &mut Criterion) {
 fn bench_detect_cycles(c: &mut Criterion) {
     let g = build_test_graph(1000);
     c.bench_function("detect_cycles_1000_nodes", |b| {
-        b.iter(|| graphify_analyze::detect_cycles(black_box(&g), 10))
+        b.iter(|| graphify_analyze::detect_cycles(black_box(&g), 10, false, false))
     });
 }
 

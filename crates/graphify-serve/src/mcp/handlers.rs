@@ -8,6 +8,21 @@ use serde_json::{Value, json};
 use crate::search::SearchIndex;
 use crate::{bfs, graph_stats, pick_seeds, subgraph_to_text};
 
+/// Measured size of one symbol entry in the explore answer, JSON included.
+const SYMBOL_CHARS: usize = 240;
+
+/// Serialized size of the explore answer, used to respect the token budget.
+fn explore_size(task: &str, seeds: &[Value], files: &[Value], relations: &[Value]) -> usize {
+    serde_json::to_string_pretty(&json!({
+        "task": task,
+        "seed_nodes": seeds,
+        "files": files,
+        "relationships_map": relations,
+    }))
+    .map(|text| text.len())
+    .unwrap_or(usize::MAX)
+}
+
 pub(crate) fn tool_result_text(text: &str) -> Value {
     json!({
         "content": [{
@@ -414,6 +429,8 @@ pub(crate) fn handle_community_bridges(graph: &KnowledgeGraph, args: &Value) -> 
                 "cross_community_edges": b.cross_community_edges,
                 "bridge_ratio": format!("{:.2}", b.bridge_ratio),
                 "communities_touched": b.communities_touched,
+                "communities_listed": b.communities_touched.len(),
+                "communities_touched_count": b.communities_touched_count,
             })
         })
         .collect();
@@ -455,12 +472,28 @@ pub(crate) fn handle_pagerank(graph: &KnowledgeGraph, args: &Value) -> Value {
 
 pub(crate) fn handle_detect_cycles(graph: &KnowledgeGraph, args: &Value) -> Value {
     let max_cycles = args["max_cycles"].as_u64().unwrap_or(10) as usize;
-    let cycles = graphify_analyze::detect_cycles(graph, max_cycles);
-    if cycles.is_empty() {
-        tool_result_text("No dependency cycles detected.")
-    } else {
-        tool_result_json(&cycles)
+    let include_tests = args["include_tests"].as_bool().unwrap_or(false);
+    let include_same_file = args["include_same_file"].as_bool().unwrap_or(false);
+
+    let report =
+        graphify_analyze::detect_cycles(graph, max_cycles, include_tests, include_same_file);
+
+    if report.cycles.is_empty()
+        && report.skipped_test_cycles == 0
+        && report.skipped_same_file_cycles == 0
+    {
+        return tool_result_text("No dependency cycles detected.");
     }
+
+    tool_result_json(&json!({
+        "cycles_found": report.cycles_found,
+        "cycles_returned": report.cycles.len(),
+        "skipped_test_cycles": report.skipped_test_cycles,
+        "skipped_same_file_cycles": report.skipped_same_file_cycles,
+        "include_tests": include_tests,
+        "include_same_file": include_same_file,
+        "cycles": report.cycles,
+    }))
 }
 
 pub(crate) fn handle_smart_summary(graph: &KnowledgeGraph, args: &Value) -> Value {
@@ -485,12 +518,50 @@ pub(crate) fn handle_smart_summary(graph: &KnowledgeGraph, args: &Value) -> Valu
 
 pub(crate) fn handle_find_similar(graph: &KnowledgeGraph, args: &Value) -> Value {
     let top_n = args["top_n"].as_u64().unwrap_or(10) as usize;
-    let embeddings = graphify_analyze::embedding::compute_embeddings(graph, 64, 10, 40);
-    let pairs = graphify_analyze::embedding::find_similar(graph, &embeddings, top_n);
-    if pairs.is_empty() {
-        tool_result_text("No structurally similar node pairs found.")
-    } else {
-        tool_result_json(&pairs)
+    let scan = graphify_analyze::similarity::find_similar(graph, top_n);
+
+    if scan.pairs.is_empty() {
+        return tool_result_text(&format!(
+            "No structurally similar pair above {:.2}: {} nodes, {} comparable symbols, {} scanned.",
+            graphify_analyze::similarity::MIN_SIMILARITY,
+            scan.nodes_total,
+            scan.nodes_filtered,
+            scan.candidates_scanned
+        ));
+    }
+
+    let pairs: Vec<Value> = scan
+        .pairs
+        .iter()
+        .map(|p| {
+            json!({
+                "node_a": p.node_a,
+                "node_b": p.node_b,
+                "label_a": p.label_a,
+                "label_b": p.label_b,
+                "similarity": p.similarity,
+                "shared_neighbours": p.shared_neighbours,
+                "same_file": share_source_file(graph, &p.node_a, &p.node_b),
+            })
+        })
+        .collect();
+
+    tool_result_json(&json!({
+        "nodes_total": scan.nodes_total,
+        "nodes_comparable": scan.nodes_filtered,
+        "candidates_scanned": scan.candidates_scanned,
+        "pairs_above_threshold": scan.pairs_above_threshold,
+        "min_similarity": graphify_analyze::similarity::MIN_SIMILARITY,
+        "min_candidate_degree": graphify_analyze::similarity::MIN_CANDIDATE_DEGREE,
+        "min_shared_neighbours": graphify_analyze::similarity::MIN_SHARED_NEIGHBOURS,
+        "pairs": pairs,
+    }))
+}
+
+fn share_source_file(graph: &KnowledgeGraph, a: &str, b: &str) -> bool {
+    match (graph.get_node(a), graph.get_node(b)) {
+        (Some(a), Some(b)) => !a.source_file.is_empty() && a.source_file == b.source_file,
+        _ => false,
     }
 }
 
@@ -526,10 +597,7 @@ pub(crate) fn handle_explore(graph: &KnowledgeGraph, index: &SearchIndex, args: 
         .iter()
         .map(|(score, id)| (id.as_str(), *score))
         .collect();
-    let mut ordered: Vec<&String> = nodes
-        .iter()
-        .filter(|id| !id.contains("_import_"))
-        .collect();
+    let mut ordered: Vec<&String> = nodes.iter().filter(|id| !id.contains("_import_")).collect();
     ordered.sort_by(|a, b| {
         let ra = rank.get(a.as_str()).copied().unwrap_or(0.0);
         let rb = rank.get(b.as_str()).copied().unwrap_or(0.0);
@@ -537,59 +605,31 @@ pub(crate) fn handle_explore(graph: &KnowledgeGraph, index: &SearchIndex, args: 
     });
     let total_symbols = ordered.len();
 
-    let mut file_groups: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut file_order: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut file_index: HashMap<String, usize> = HashMap::new();
     for node_id in ordered {
         if let Some(node) = graph.get_node(node_id) {
-            file_groups
-                .entry(node.source_file.clone())
-                .or_default()
-                .push(json!({
-                    "id": node.id,
-                    "label": node.label,
-                    "type": node.node_type,
-                    "location": node.source_location,
-                    "community": node.community,
-                }));
+            let symbol = json!({
+                "id": node.id,
+                "label": node.label,
+                "type": node.node_type,
+                "location": node.source_location,
+                "community": node.community,
+            });
+            match file_index.get(&node.source_file) {
+                Some(&index) => file_order[index].1.push(symbol),
+                None => {
+                    file_index.insert(node.source_file.clone(), file_order.len());
+                    file_order.push((node.source_file.clone(), vec![symbol]));
+                }
+            }
         }
     }
 
-    let mut sorted_files: Vec<_> = file_groups.into_iter().collect();
-    sorted_files.sort_by_key(|b| std::cmp::Reverse(b.1.len()));
-    sorted_files.truncate(max_files);
-
+    let files_available = file_order.len();
+    let files_shown = files_available.min(max_files);
     let char_budget = budget * 4;
-    let mut files_output: Vec<Value> = Vec::new();
-    let mut used = 0;
-
-    for (file_path, symbols) in &sorted_files {
-        if used >= char_budget {
-            break;
-        }
-        let kept: Vec<Value> = symbols.iter().take(30).cloned().collect();
-        files_output.push(json!({
-            "file": file_path,
-            "symbols": kept,
-        }));
-        used += file_path.len() + kept.len() * 100;
-    }
-
-    // Limit relation_map to remaining budget
-    let remaining = char_budget.saturating_sub(used);
-    let max_relations = (remaining / 80).max(20);
-    let relation_map: Vec<Value> = edges
-        .iter()
-        .take(max_relations)
-        .map(|(src, tgt)| {
-            let src_label = graph.get_node(src).map(|n| n.label.as_str()).unwrap_or(src);
-            let tgt_label = graph.get_node(tgt).map(|n| n.label.as_str()).unwrap_or(tgt);
-            json!({
-                "from": src_label,
-                "from_id": src,
-                "to": tgt_label,
-                "to_id": tgt,
-            })
-        })
-        .collect();
+    let symbols_per_file = (char_budget / files_shown.max(1) / SYMBOL_CHARS).clamp(2, 30);
 
     let seed_labels: Vec<Value> = seeds
         .iter()
@@ -600,10 +640,43 @@ pub(crate) fn handle_explore(graph: &KnowledgeGraph, index: &SearchIndex, args: 
         })
         .collect();
 
+    let mut files_output: Vec<Value> = Vec::new();
+    for (file_path, symbols) in file_order.iter().take(files_shown) {
+        let kept: Vec<Value> = symbols.iter().take(symbols_per_file).cloned().collect();
+        files_output.push(json!({
+            "file": file_path,
+            "symbols": kept,
+        }));
+        if files_output.len() > 1
+            && explore_size(task, &seed_labels, &files_output, &[]) > char_budget
+        {
+            files_output.pop();
+            break;
+        }
+    }
+
+    let mut relation_map: Vec<Value> = Vec::new();
+    for (src, tgt) in &edges {
+        let src_label = graph.get_node(src).map(|n| n.label.as_str()).unwrap_or(src);
+        let tgt_label = graph.get_node(tgt).map(|n| n.label.as_str()).unwrap_or(tgt);
+        relation_map.push(json!({
+            "from": src_label,
+            "from_id": src,
+            "to": tgt_label,
+            "to_id": tgt,
+        }));
+        if explore_size(task, &seed_labels, &files_output, &relation_map) > char_budget {
+            relation_map.pop();
+            break;
+        }
+    }
+
     tool_result_json(&json!({
         "task": task,
         "seed_nodes": seed_labels,
+        "files_available": files_available,
         "files_explored": files_output.len(),
+        "symbols_per_file": symbols_per_file,
         "total_symbols": total_symbols,
         "relationships": relation_map.len(),
         "files": files_output,

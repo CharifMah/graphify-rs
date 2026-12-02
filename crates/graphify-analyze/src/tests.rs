@@ -336,6 +336,7 @@ fn community_bridges_finds_cross_community_nodes() {
     assert_eq!(bridge_entry.total_edges, 3);
     assert!(bridge_entry.communities_touched.contains(&0));
     assert!(bridge_entry.communities_touched.contains(&1));
+    assert_eq!(bridge_entry.communities_touched_count, 2);
 }
 
 #[test]
@@ -388,33 +389,104 @@ fn pagerank_returns_top_n() {
 }
 
 #[test]
+fn community_bridges_lists_a_capped_set_of_communities() {
+    let mut hub = simple_node("hub");
+    hub.community = Some(0);
+    let mut nodes = vec![hub];
+    let mut edges = Vec::new();
+    for inner in 1..=3 {
+        let id = format!("inner{inner}");
+        let mut node = simple_node(&id);
+        node.community = Some(0);
+        nodes.push(node);
+        edges.push(simple_edge("hub", &id));
+    }
+    for community in 1..=20 {
+        let id = format!("c{community}");
+        let mut node = simple_node(&id);
+        node.community = Some(community);
+        nodes.push(node);
+        edges.push(simple_edge("hub", &id));
+    }
+    let g = build_graph(&nodes, &edges);
+    let mut communities: HashMap<usize, Vec<String>> = HashMap::new();
+    for node in &nodes {
+        communities
+            .entry(node.community.unwrap())
+            .or_default()
+            .push(node.id.clone());
+    }
+
+    let bridges = community_bridges(&g, &communities, 50);
+    let entry = bridges.iter().find(|b| b.id == "hub").unwrap();
+    assert_eq!(entry.communities_touched_count, 21);
+    assert_eq!(entry.communities_touched.len(), MAX_COMMUNITIES_LISTED);
+    assert_eq!(entry.communities_touched[0], 0);
+}
+
+#[test]
 fn detect_cycles_no_cycles() {
     let g = build_graph(
         &[simple_node("a"), simple_node("b"), simple_node("c")],
         &[simple_edge("a", "b"), simple_edge("b", "c")],
     );
-    let cycles = detect_cycles(&g, 10);
-    assert!(cycles.is_empty(), "tree should have no cycles");
+    let report = detect_cycles(&g, 10, false, false);
+    assert!(report.cycles.is_empty(), "tree should have no cycles");
 }
 
 #[test]
 fn detect_cycles_finds_triangle() {
     let g = build_graph(
-        &[simple_node("a"), simple_node("b"), simple_node("c")],
+        &[
+            make_node("a", "a", "src/a.rs"),
+            make_node("b", "b", "src/b.rs"),
+            make_node("c", "c", "src/c.rs"),
+        ],
         &[
             simple_edge("a", "b"),
             simple_edge("b", "c"),
             simple_edge("c", "a"),
         ],
     );
-    let cycles = detect_cycles(&g, 10);
-    assert!(!cycles.is_empty(), "triangle should be detected as a cycle");
-    assert!(cycles[0].nodes.len() >= 3);
-    assert!((cycles[0].severity - 1.0 / 3.0).abs() < 0.01);
+    let report = detect_cycles(&g, 10, false, false);
+    assert!(!report.cycles.is_empty(), "triangle should be detected");
+    assert!(report.cycles[0].nodes.len() >= 3);
+    assert!((report.cycles[0].severity - 1.0 / 3.0).abs() < 0.01);
+}
+
+#[test]
+fn detect_cycles_skips_same_file_cycles() {
+    let g = build_graph(
+        &[simple_node("a"), simple_node("b")],
+        &[simple_edge("a", "b"), simple_edge("b", "a")],
+    );
+    let report = detect_cycles(&g, 10, false, false);
+    assert!(report.cycles.is_empty(), "intra-file cycle is not debt");
+    assert_eq!(report.skipped_same_file_cycles, 1);
+
+    let all = detect_cycles(&g, 10, false, true);
+    assert_eq!(all.cycles.len(), 1);
+}
+
+#[test]
+fn detect_cycles_skips_test_nodes() {
+    let g = build_graph(
+        &[
+            make_node("a", "a", "src/a.rs"),
+            make_node("b", "b", "tests/b.rs"),
+        ],
+        &[simple_edge("a", "b"), simple_edge("b", "a")],
+    );
+    let report = detect_cycles(&g, 10, false, false);
+    assert!(report.cycles.is_empty(), "test module cycle is not debt");
+    assert_eq!(report.skipped_test_cycles, 1);
+
+    let all = detect_cycles(&g, 10, true, false);
+    assert_eq!(all.cycles.len(), 1);
 }
 
 #[test]
 fn detect_cycles_empty_graph() {
     let g = KnowledgeGraph::new();
-    assert!(detect_cycles(&g, 10).is_empty());
+    assert!(detect_cycles(&g, 10, false, false).cycles.is_empty());
 }

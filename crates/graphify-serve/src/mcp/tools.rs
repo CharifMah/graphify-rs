@@ -183,7 +183,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "community_bridges",
-            "description": "Find nodes that bridge multiple communities. These nodes connect different parts of the codebase.",
+            "description": "Find nodes that bridge multiple communities. These nodes connect different parts of the codebase. Each bridge lists at most 8 communities, most connected first, with its exact community count.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -224,13 +224,21 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "detect_cycles",
-            "description": "Detect dependency cycles in the graph using Tarjan's algorithm. Finds circular dependencies (A imports B imports C imports A) that indicate architectural debt.",
+            "description": "Detect dependency cycles in the graph using Tarjan's algorithm. Finds circular dependencies (A imports B imports C imports A) that indicate architectural debt. Cycles touching a test module and cycles confined to one file are counted but not returned unless asked for.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "max_cycles": {
                         "type": "number",
                         "description": "Maximum number of cycles to return (default: 10)"
+                    },
+                    "include_tests": {
+                        "type": "boolean",
+                        "description": "Also return cycles that touch a test module (default: false)"
+                    },
+                    "include_same_file": {
+                        "type": "boolean",
+                        "description": "Also return cycles whose nodes all live in one file (default: false)"
                     }
                 }
             }
@@ -255,7 +263,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "find_similar",
-            "description": "Find structurally similar node pairs using graph embeddings. Identifies nodes with similar connectivity patterns that may be redundant or candidates for refactoring.",
+            "description": "Find structurally similar symbol pairs by neighbour overlap (Jaccard of what each symbol calls or uses). Files, imports, test helpers and nodes with fewer than 3 edges are excluded, at least 2 shared neighbours are required, and the answer reports how many nodes survived the filters. Use it to spot possible duplicate or redundant code.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

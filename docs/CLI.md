@@ -221,13 +221,13 @@ If the specified graph file does not exist, `serve` automatically runs a fast AS
 | `shortest_path` | Find shortest path between two nodes |
 | `find_all_paths` | Enumerate all simple paths between two nodes (DFS, max 50) |
 | `weighted_path` | Dijkstra shortest path using edge weights (1/weight distance) |
-| `community_bridges` | Find top-N cross-community bridge nodes by bridge ratio |
+| `community_bridges` | Find top-N cross-community bridge nodes by bridge ratio (at most 8 communities listed per node, exact count reported) |
 | `graph_diff` | Compare two graph snapshots and return added/removed nodes and edges |
 | `pagerank` | Compute PageRank importance scores (identifies structurally critical nodes) |
-| `detect_cycles` | Detect dependency cycles using Tarjan's SCC algorithm |
+| `detect_cycles` | Detect dependency cycles using Tarjan's SCC algorithm; test-module and single-file cycles are counted, not returned, unless `include_tests` / `include_same_file` |
 | `smart_summary` | Multi-level graph summary (detailed / community / architecture) |
-| `find_similar` | Find structurally similar node pairs via graph embeddings |
-| `explore` | Explore the graph for a task: keyword search + BFS + file grouping in a single call |
+| `find_similar` | Find structurally similar symbol pairs by neighbour overlap; files, imports, test helpers and nodes under 3 edges are filtered out, 2 shared neighbours are required, and the survivor count is reported |
+| `explore` | Explore the graph for a task: keyword search + BFS + file grouping in a single call, files ordered by relevance with a per-file symbol cap |
 
 #### Examples
 

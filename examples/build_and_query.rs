@@ -46,7 +46,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     // 7. Detect dependency cycles
-    let cycles = graphify_analyze::detect_cycles(&graph, 5);
+    let report = graphify_analyze::detect_cycles(&graph, 5, false, false);
+    let cycles = report.cycles;
     if cycles.is_empty() {
         println!("\nNo dependency cycles found.");
     } else {

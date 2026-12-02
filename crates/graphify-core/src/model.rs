@@ -150,7 +150,10 @@ pub struct BridgeNode {
     pub cross_community_edges: usize,
     /// Ratio of cross-community edges to total edges (0.0–1.0).
     pub bridge_ratio: f64,
+    /// Most connected communities first, capped by `MAX_COMMUNITIES_LISTED`.
     pub communities_touched: Vec<usize>,
+    /// Exact number of communities reached, including the node's own.
+    pub communities_touched_count: usize,
 }
 
 /// PageRank importance score for a node.
@@ -183,12 +186,13 @@ pub struct TemporalNode {
     pub risk_score: f64,
 }
 
-/// A pair of structurally similar nodes found via graph embedding.
+/// A pair of structurally similar nodes found by neighbour overlap.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimilarPair {
     pub node_a: String,
     pub node_b: String,
     pub similarity: f64,
+    pub shared_neighbours: usize,
     pub label_a: String,
     pub label_b: String,
 }

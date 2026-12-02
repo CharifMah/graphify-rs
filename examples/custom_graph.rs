@@ -124,7 +124,7 @@ fn main() -> anyhow::Result<()> {
         println!("  - {} (score: {:.4})", pr.label, pr.score);
     }
 
-    let cycles = graphify_analyze::detect_cycles(&graph, 5);
+    let cycles = graphify_analyze::detect_cycles(&graph, 5, false, false).cycles;
     println!("\nDependency cycles: {}", cycles.len());
 
     // Export
