@@ -168,6 +168,24 @@ enum Commands {
         #[arg()]
         graph: Option<String>,
     },
+    /// Print the textual arborescence of the indexed repository
+    Tree {
+        /// Path to graph.json
+        #[arg()]
+        graph: Option<String>,
+        /// Subdirectory to render (default: whole repository)
+        #[arg(long)]
+        root: Option<String>,
+        /// Maximum directory depth (default: 8)
+        #[arg(long)]
+        depth: Option<usize>,
+        /// Hide the files and their symbol counts, keep the directories
+        #[arg(long)]
+        folders_only: bool,
+        /// Token budget (default: 4000)
+        #[arg(long)]
+        budget: Option<usize>,
+    },
     /// Find test files affected by changed source files
     Affected {
         /// Changed file paths (relative to project root)
@@ -532,6 +550,27 @@ async fn main() -> Result<()> {
             });
             cmd_stats(&gp)?;
         }
+        Commands::Tree {
+            graph,
+            root,
+            depth,
+            folders_only,
+            budget,
+        } => {
+            let gp = graph.unwrap_or_else(|| {
+                paths::resolve_default_output(Path::new("."))
+                    .join("graph.json")
+                    .to_string_lossy()
+                    .to_string()
+            });
+            let options = graphify_serve::tree::TreeOptions {
+                root: root.unwrap_or_default(),
+                max_depth: depth.unwrap_or(8),
+                include_files: !folders_only,
+                budget: budget.unwrap_or(4000),
+            };
+            cmd_tree(&gp, &options)?;
+        }
         Commands::Affected {
             files,
             stdin,
@@ -709,6 +748,22 @@ fn cmd_diff(old_path: &str, new_path: &str, output_format: &str) -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+fn cmd_tree(graph_path: &str, options: &graphify_serve::tree::TreeOptions) -> Result<()> {
+    let gp = PathBuf::from(graph_path);
+    if !gp.exists() {
+        anyhow::bail!("Graph file not found: {}", gp.display());
+    }
+
+    let json_str = std::fs::read_to_string(&gp).context("Could not read graph file")?;
+    let json_value: serde_json::Value =
+        serde_json::from_str(&json_str).context("Could not parse graph JSON")?;
+    let graph = graphify_core::graph::KnowledgeGraph::from_node_link_json(&json_value)
+        .context("Could not load graph from JSON")?;
+
+    print!("{}", graphify_serve::tree::tree_text(&graph, options));
     Ok(())
 }
 

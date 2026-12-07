@@ -268,6 +268,16 @@ pub(crate) fn handle_graph_stats(graph: &KnowledgeGraph) -> Value {
     tool_result_json(&stats)
 }
 
+pub(crate) fn handle_tree(graph: &KnowledgeGraph, args: &Value) -> Value {
+    let options = crate::tree::TreeOptions {
+        root: args["root"].as_str().unwrap_or("").to_string(),
+        max_depth: args["depth"].as_u64().unwrap_or(8) as usize,
+        include_files: args["files"].as_bool().unwrap_or(true),
+        budget: args["budget"].as_u64().unwrap_or(4000) as usize,
+    };
+    tool_result_text(&crate::tree::tree_text(graph, &options))
+}
+
 pub(crate) fn handle_shortest_path(graph: &KnowledgeGraph, args: &Value) -> Value {
     let source = args["source"].as_str().unwrap_or("");
     let target = args["target"].as_str().unwrap_or("");

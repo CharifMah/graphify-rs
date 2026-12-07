@@ -118,6 +118,34 @@ pub(crate) fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "tree",
+            "description": "Render the textual arborescence of the indexed repository: every directory and subdirectory with its aggregate symbol and file counts, plus each file's symbol count, sized to fit one prompt. Use it to see the crate and module layout before exploring.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "root": {
+                        "type": "string",
+                        "description": "Subdirectory to render (e.g. 'crates/jeu'); default: the whole repository"
+                    },
+                    "depth": {
+                        "type": "integer",
+                        "description": "Maximum directory depth rendered (default: 8); deeper levels collapse into aggregate lines",
+                        "default": 8
+                    },
+                    "files": {
+                        "type": "boolean",
+                        "description": "List the files with their symbol count (default: true)",
+                        "default": true
+                    },
+                    "budget": {
+                        "type": "number",
+                        "description": "Token budget for the answer (default: 4000)",
+                        "default": 4000
+                    }
+                }
+            }
+        },
+        {
             "name": "shortest_path",
             "description": "Find the shortest path between two nodes in the knowledge graph.",
             "inputSchema": {

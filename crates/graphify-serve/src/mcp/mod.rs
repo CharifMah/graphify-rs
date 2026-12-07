@@ -54,6 +54,7 @@ fn dispatch_tools_call(graph: &KnowledgeGraph, index: &SearchIndex, request: &Va
         "get_community" => handlers::handle_get_community(graph, args),
         "god_nodes" => handlers::handle_god_nodes(graph, args),
         "graph_stats" => handlers::handle_graph_stats(graph),
+        "tree" => handlers::handle_tree(graph, args),
         "shortest_path" => handlers::handle_shortest_path(graph, args),
         "find_all_paths" => handlers::handle_find_all_paths(graph, args),
         "weighted_path" => handlers::handle_weighted_path(graph, args),
@@ -307,7 +308,7 @@ mod tests {
         let req = json!({"jsonrpc": "2.0", "method": "tools/list", "id": 2});
         let resp = dispatch(&g, &idx, &req).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 17);
 
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"query_graph"));
@@ -316,6 +317,7 @@ mod tests {
         assert!(names.contains(&"get_community"));
         assert!(names.contains(&"god_nodes"));
         assert!(names.contains(&"graph_stats"));
+        assert!(names.contains(&"tree"));
         assert!(names.contains(&"shortest_path"));
     }
 

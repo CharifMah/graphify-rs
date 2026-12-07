@@ -5,6 +5,7 @@
 
 pub mod mcp;
 pub mod search;
+pub mod tree;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
