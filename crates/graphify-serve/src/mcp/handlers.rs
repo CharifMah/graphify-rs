@@ -124,11 +124,16 @@ pub(crate) fn resolve_node_id(graph: &KnowledgeGraph, node_id: &str) -> Result<S
         return Ok(node_id.to_string());
     }
 
-    let suffix = format!("_{}", node_id.to_lowercase());
+    let lName = node_id.to_lowercase();
+    let lSymbolSuffix = format!("_{lName}");
+    let lFileSuffix = format!("_{lName}_rs");
     let mut candidates: Vec<(usize, String)> = graph
         .node_ids()
         .into_iter()
-        .filter(|id| id.to_lowercase().ends_with(&suffix))
+        .filter(|id| {
+            let lLower = id.to_lowercase();
+            lLower.ends_with(&lSymbolSuffix) || lLower.ends_with(&lFileSuffix)
+        })
         .map(|id| (graph.degree(&id), id))
         .collect();
 
