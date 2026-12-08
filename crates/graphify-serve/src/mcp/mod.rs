@@ -7,7 +7,7 @@ mod handlers;
 mod tools;
 
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use graphify_core::graph::KnowledgeGraph;
@@ -40,7 +40,12 @@ fn jsonrpc_error(id: &Value, code: i64, message: &str) -> Value {
     })
 }
 
-fn dispatch_tools_call(graph: &KnowledgeGraph, index: &SearchIndex, request: &Value) -> Value {
+fn dispatch_tools_call(
+    graph: &KnowledgeGraph,
+    index: &SearchIndex,
+    source: &GraphSource,
+    request: &Value,
+) -> Value {
     let id = &request["id"];
     let tool_name = request["params"]["name"].as_str().unwrap_or("");
     let args = &request["params"]["arguments"];
@@ -53,7 +58,7 @@ fn dispatch_tools_call(graph: &KnowledgeGraph, index: &SearchIndex, request: &Va
         "get_neighbors" => handlers::handle_get_neighbors(graph, args),
         "get_community" => handlers::handle_get_community(graph, args),
         "god_nodes" => handlers::handle_god_nodes(graph, args),
-        "graph_stats" => handlers::handle_graph_stats(graph),
+        "graph_stats" => handlers::handle_graph_stats(graph, source),
         "tree" => handlers::handle_tree(graph, args),
         "shortest_path" => handlers::handle_shortest_path(graph, args),
         "find_all_paths" => handlers::handle_find_all_paths(graph, args),
@@ -71,7 +76,12 @@ fn dispatch_tools_call(graph: &KnowledgeGraph, index: &SearchIndex, request: &Va
     jsonrpc_response(id, result)
 }
 
-fn dispatch(graph: &KnowledgeGraph, index: &SearchIndex, request: &Value) -> Option<Value> {
+fn dispatch(
+    graph: &KnowledgeGraph,
+    index: &SearchIndex,
+    source: &GraphSource,
+    request: &Value,
+) -> Option<Value> {
     let method = request["method"].as_str().unwrap_or("");
     let id = &request["id"];
 
@@ -105,7 +115,7 @@ fn dispatch(graph: &KnowledgeGraph, index: &SearchIndex, request: &Value) -> Opt
                 }),
             ))
         }
-        "tools/call" => Some(dispatch_tools_call(graph, index, request)),
+        "tools/call" => Some(dispatch_tools_call(graph, index, source, request)),
         "ping" => Some(jsonrpc_response(id, json!({}))),
         _ => {
             if id.is_null() {
@@ -126,22 +136,79 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Reload the graph and search index from `path` if its mtime has advanced
-/// past `last_modified`. On success, updates all three in place. On failure
-/// (e.g. the file is mid-write from a concurrent `graphify build`), logs the
-/// error and keeps serving the previously loaded graph; the reload is retried
-/// on the next request since `last_modified` is left unchanged.
+/// Where the served graph came from, when it was read, and which file mtime
+/// that read was based on. The three drive the freshness fields of
+/// `graph_stats` and the hot reload.
+pub(crate) struct GraphSource {
+    path: Option<PathBuf>,
+    loaded_at: SystemTime,
+    observed_mtime: Option<SystemTime>,
+}
+
+impl GraphSource {
+    /// Record a graph read from `path` that started at `loaded_at`, from a file
+    /// stamped `observed_mtime` just before the read. Keeping that stamp (and
+    /// not one taken after the read) is what lets a rebuild landing during the
+    /// read trigger a reload on the next request instead of being mistaken for
+    /// the file that was read.
+    fn from_file(path: &Path, loaded_at: SystemTime, observed_mtime: Option<SystemTime>) -> Self {
+        Self {
+            path: Some(path.to_path_buf()),
+            loaded_at,
+            observed_mtime,
+        }
+    }
+
+    /// Graph served without a file behind it, used by tests.
+    #[cfg(test)]
+    fn in_memory(loaded_at: SystemTime, observed_mtime: Option<SystemTime>) -> Self {
+        Self {
+            path: None,
+            loaded_at,
+            observed_mtime,
+        }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn loaded_at(&self) -> SystemTime {
+        self.loaded_at
+    }
+
+    fn observed_mtime(&self) -> Option<SystemTime> {
+        self.observed_mtime
+    }
+
+    /// Stamp of the graph file as it is on disk right now.
+    fn current_mtime(&self) -> Option<SystemTime> {
+        self.path.as_deref().and_then(file_mtime)
+    }
+
+    /// The file changed after the graph was read: the answer is one build behind.
+    fn is_stale(&self, current_mtime: Option<SystemTime>) -> bool {
+        current_mtime.is_some_and(|modified| modified > self.loaded_at)
+    }
+}
+
+/// Reload the graph and search index from `path` when its mtime has advanced
+/// past the one recorded in `source`. On success, updates all three in place.
+/// On failure (e.g. the file is mid-write from a concurrent `graphify build`),
+/// logs the error and keeps serving the previously loaded graph; the reload is
+/// retried on the next request since `source` is left unchanged.
 fn reload_if_changed(
     path: &Path,
     graph: &mut KnowledgeGraph,
     index: &mut SearchIndex,
-    last_modified: &mut Option<SystemTime>,
+    source: &mut GraphSource,
 ) {
     let current = file_mtime(path);
-    if current.is_none() || current == *last_modified {
+    if current.is_none() || current == source.observed_mtime() {
         return;
     }
 
+    let loaded_at = SystemTime::now();
     match crate::load_graph(path) {
         Ok(new_graph) => {
             let new_index = SearchIndex::build(&new_graph);
@@ -154,7 +221,7 @@ fn reload_if_changed(
             );
             *graph = new_graph;
             *index = new_index;
-            *last_modified = current;
+            *source = GraphSource::from_file(path, loaded_at, current);
         }
         Err(e) => {
             error!("failed to reload graph {}: {e}", path.display());
@@ -166,9 +233,11 @@ fn reload_if_changed(
 /// responses to stdout. Logs go to stderr so they don't interfere with the
 /// protocol.
 pub fn run_mcp_server(graph_path: &Path) -> Result<(), ServeError> {
+    let loaded_at = SystemTime::now();
+    let observed_mtime = file_mtime(graph_path);
     let mut graph = crate::load_graph(graph_path)?;
     let mut search_index = SearchIndex::build(&graph);
-    let mut last_modified = file_mtime(graph_path);
+    let mut source = GraphSource::from_file(graph_path, loaded_at, observed_mtime);
     let stats = crate::graph_stats(&graph);
     let null = Value::Null;
     info!(
@@ -208,14 +277,9 @@ pub fn run_mcp_server(graph_path: &Path) -> Result<(), ServeError> {
             }
         };
 
-        reload_if_changed(
-            graph_path,
-            &mut graph,
-            &mut search_index,
-            &mut last_modified,
-        );
+        reload_if_changed(graph_path, &mut graph, &mut search_index, &mut source);
 
-        if let Some(response) = dispatch(&graph, &search_index, &request) {
+        if let Some(response) = dispatch(&graph, &search_index, &source, &request) {
             let out = match serde_json::to_string(&response) {
                 Ok(s) => s,
                 Err(e) => {
@@ -241,6 +305,17 @@ mod tests {
     use graphify_core::confidence::Confidence;
     use graphify_core::model::{GraphEdge, GraphNode, NodeType};
     use std::collections::HashMap;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// Same dispatch, served from an in-memory graph with no file behind it.
+    fn dispatch(graph: &KnowledgeGraph, index: &SearchIndex, request: &Value) -> Option<Value> {
+        super::dispatch(
+            graph,
+            index,
+            &GraphSource::in_memory(SystemTime::now(), None),
+            request,
+        )
+    }
 
     fn make_node(id: &str, label: &str, community: Option<usize>) -> GraphNode {
         GraphNode {
@@ -513,7 +588,7 @@ mod tests {
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
         let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
         assert!(
-            parsed["path_count"].as_u64().unwrap() >= 2,
+            parsed["paths_total"].as_u64().unwrap() >= 2,
             "should find multiple paths"
         );
     }
@@ -533,7 +608,9 @@ mod tests {
         let resp = dispatch(&g, &idx, &req).unwrap();
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
         let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
-        assert_eq!(parsed["path_count"].as_u64().unwrap(), 0);
+        assert_eq!(parsed["paths_total"].as_u64().unwrap(), 0);
+        assert_eq!(parsed["paths_shown"].as_u64().unwrap(), 0);
+        assert_eq!(parsed["truncated"], false);
     }
 
     #[test]
@@ -628,5 +705,304 @@ mod tests {
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
         let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
         assert!(parsed["path_length"].as_u64().unwrap() >= 1);
+    }
+
+    fn suggest_graph() -> KnowledgeGraph {
+        let mut g = KnowledgeGraph::new();
+        for id in [
+            "crates_a_src_mod_rs_cullingdebugviewmodels",
+            "crates_b_src_mod_rs_cullingdebugviewmodels",
+            "crates_c_src_mod_rs_cullingdebugviewmodels",
+        ] {
+            g.add_node(make_node(id, "CullingDebugViewModels", None))
+                .unwrap();
+        }
+        g.add_node(make_node("crates_d_src_mod_rs_calls_b", "CallsB", None))
+            .unwrap();
+        g.add_node(make_node("crates_d_src_mod_rs_calls_c", "CallsC", None))
+            .unwrap();
+        g.add_edge(make_edge(
+            "crates_d_src_mod_rs_calls_b",
+            "crates_b_src_mod_rs_cullingdebugviewmodels",
+        ))
+        .unwrap();
+        g.add_edge(make_edge(
+            "crates_d_src_mod_rs_calls_c",
+            "crates_b_src_mod_rs_cullingdebugviewmodels",
+        ))
+        .unwrap();
+        g.add_edge(make_edge(
+            "crates_b_src_mod_rs_cullingdebugviewmodels",
+            "crates_a_src_mod_rs_cullingdebugviewmodels",
+        ))
+        .unwrap();
+        g
+    }
+
+    #[test]
+    fn test_get_node_suggests_full_ids_for_a_bare_name() {
+        let g = suggest_graph();
+        let idx = test_index(&g);
+        let req = json!({
+            "jsonrpc": "2.0", "method": "tools/call", "id": 30,
+            "params": {"name": "get_node", "arguments": {"node_id": "CullingDebugViewModels"}}
+        });
+        let resp = dispatch(&g, &idx, &req).unwrap();
+        assert!(resp["result"]["isError"].as_bool().unwrap_or(false));
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("Node not found: CullingDebugViewModels. Did you mean: "),
+            "unexpected message: {text}"
+        );
+        assert!(
+            text.contains("crates_b_src_mod_rs_cullingdebugviewmodels (degree 3)"),
+            "unexpected message: {text}"
+        );
+        assert!(
+            text.contains("crates_a_src_mod_rs_cullingdebugviewmodels (degree 1)"),
+            "unexpected message: {text}"
+        );
+        let first = text
+            .find("crates_b_src_mod_rs_cullingdebugviewmodels")
+            .unwrap();
+        let second = text
+            .find("crates_a_src_mod_rs_cullingdebugviewmodels")
+            .unwrap();
+        assert!(first < second, "highest degree comes first: {text}");
+    }
+
+    #[test]
+    fn test_get_neighbors_suggests_full_ids_for_a_bare_name() {
+        let g = suggest_graph();
+        let idx = test_index(&g);
+        let req = json!({
+            "jsonrpc": "2.0", "method": "tools/call", "id": 31,
+            "params": {"name": "get_neighbors", "arguments": {"node_id": "cullingdebugviewmodels"}}
+        });
+        let resp = dispatch(&g, &idx, &req).unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(
+                "Node not found: cullingdebugviewmodels. Did you mean: crates_b_src_mod_rs_cullingdebugviewmodels"
+            ),
+            "unexpected message: {text}"
+        );
+    }
+
+    #[test]
+    fn test_unknown_node_name_states_the_expected_id_shape() {
+        let g = test_graph();
+        let idx = test_index(&g);
+        let req = json!({
+            "jsonrpc": "2.0", "method": "tools/call", "id": 32,
+            "params": {"name": "get_node", "arguments": {"node_id": "CullingDebugViewModels"}}
+        });
+        let resp = dispatch(&g, &idx, &req).unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            text,
+            "Node not found: CullingDebugViewModels. ids look like crates_<crate>_src_<module>_rs_<symbol>; use query_graph with a bare name to find one"
+        );
+    }
+
+    #[test]
+    fn test_node_suggestions_stop_at_five() {
+        let mut g = KnowledgeGraph::new();
+        g.add_node(make_node("crates_x_src_mod_rs_hub", "Hub", None))
+            .unwrap();
+        for branch in 0..7 {
+            let id = format!("crates_a_src_m{branch}_rs_widget");
+            g.add_node(make_node(&id, "Widget", None)).unwrap();
+        }
+        for branch in 0..3 {
+            g.add_edge(make_edge(
+                &format!("crates_a_src_m{branch}_rs_widget"),
+                "crates_x_src_mod_rs_hub",
+            ))
+            .unwrap();
+        }
+
+        let idx = test_index(&g);
+        let req = json!({
+            "jsonrpc": "2.0", "method": "tools/call", "id": 33,
+            "params": {"name": "get_node", "arguments": {"node_id": "widget"}}
+        });
+        let resp = dispatch(&g, &idx, &req).unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            text.matches("(degree ").count(),
+            5,
+            "unexpected message: {text}"
+        );
+        assert!(text.contains("crates_a_src_m0_rs_widget (degree 1)"));
+        assert!(!text.contains("crates_a_src_m6_rs_widget"));
+    }
+
+    fn fan_graph(branches: usize, label: &str) -> KnowledgeGraph {
+        let mut g = KnowledgeGraph::new();
+        g.add_node(make_node("src", "Src", None)).unwrap();
+        g.add_node(make_node("dst", "Dst", None)).unwrap();
+        for branch in 0..branches {
+            let mid = format!("mid{branch}");
+            g.add_node(make_node(&mid, label, None)).unwrap();
+            g.add_edge(make_edge("src", &mid)).unwrap();
+            g.add_edge(make_edge(&mid, "dst")).unwrap();
+        }
+        g
+    }
+
+    fn find_all_paths_text(g: &KnowledgeGraph, arguments: Value) -> String {
+        let idx = test_index(g);
+        let req = json!({
+            "jsonrpc": "2.0", "method": "tools/call", "id": 34,
+            "params": {"name": "find_all_paths", "arguments": arguments}
+        });
+        let resp = dispatch(g, &idx, &req).unwrap();
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn test_find_all_paths_reports_edges_not_nodes() {
+        let g = test_graph();
+        let text = find_all_paths_text(&g, json!({"source": "auth", "target": "db"}));
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        let paths = parsed["paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 2);
+        for path in paths {
+            assert!(path.get("length").is_none(), "length is now edges: {path}");
+            let nodes = path["nodes"].as_array().unwrap().len();
+            assert_eq!(path["edges"].as_u64().unwrap() as usize, nodes - 1);
+        }
+        assert_eq!(paths[0]["edges"], 1);
+        assert_eq!(paths[1]["edges"], 2);
+    }
+
+    #[test]
+    fn test_find_all_paths_bounds_max_length_in_edges() {
+        let g = fan_graph(3, "Mid");
+        let text = find_all_paths_text(
+            &g,
+            json!({"source": "src", "target": "dst", "max_length": 1}),
+        );
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["paths_total"], 0);
+        assert_eq!(parsed["truncated"], false);
+    }
+
+    #[test]
+    fn test_find_all_paths_keeps_every_path_within_defaults() {
+        let g = fan_graph(3, "Mid");
+        let text = find_all_paths_text(&g, json!({"source": "src", "target": "dst"}));
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["paths_total"], 3);
+        assert_eq!(parsed["paths_shown"], 3);
+        assert_eq!(parsed["truncated"], false);
+        assert!(parsed.get("note").is_none());
+    }
+
+    #[test]
+    fn test_find_all_paths_truncates_to_max_paths() {
+        let g = fan_graph(8, "Mid");
+        let text = find_all_paths_text(
+            &g,
+            json!({"source": "src", "target": "dst", "max_paths": 3}),
+        );
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["paths_total"], 8);
+        assert_eq!(parsed["paths_shown"], 3);
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["paths"].as_array().unwrap().len(), 3);
+        assert!(
+            parsed["note"]
+                .as_str()
+                .unwrap()
+                .contains("3 of 8 paths returned")
+        );
+    }
+
+    #[test]
+    fn test_find_all_paths_truncates_to_budget_bytes() {
+        let long_label = "x".repeat(400);
+        let g = fan_graph(8, &long_label);
+        let text = find_all_paths_text(
+            &g,
+            json!({"source": "src", "target": "dst", "budget_bytes": 1000}),
+        );
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["paths_total"], 8);
+        assert_eq!(parsed["paths_shown"], 1);
+        assert_eq!(parsed["truncated"], true);
+        assert!(
+            parsed["note"]
+                .as_str()
+                .unwrap()
+                .contains("raise max_paths or budget_bytes")
+        );
+    }
+
+    #[test]
+    fn test_graph_stats_reports_freshness_fields() {
+        let g = test_graph();
+        let idx = test_index(&g);
+        let req = json!({
+            "jsonrpc": "2.0", "method": "tools/call", "id": 35,
+            "params": {"name": "graph_stats", "arguments": {}}
+        });
+        let resp = dispatch(&g, &idx, &req).unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert!(parsed["graph_path"].is_null());
+        assert!(parsed["file_modified_at"].is_null());
+        assert_eq!(parsed["stale"], false);
+        let loaded_at = parsed["loaded_at"].as_str().unwrap();
+        assert_eq!(loaded_at.len(), 20);
+        assert!(loaded_at.ends_with('Z'));
+        assert!(
+            parsed["reload_hint"]
+                .as_str()
+                .unwrap()
+                .contains("reloads the graph automatically")
+        );
+    }
+
+    #[test]
+    fn test_graph_stats_flags_a_file_newer_than_the_load() {
+        let path =
+            std::env::temp_dir().join(format!("graphify_stats_stale_{}.json", std::process::id()));
+        std::fs::write(&path, "{}").unwrap();
+        let source = GraphSource::from_file(&path, UNIX_EPOCH, Some(UNIX_EPOCH));
+        let g = test_graph();
+
+        let resp = handlers::handle_graph_stats(&g, &source);
+        let text = resp["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["stale"].as_bool(), Some(true));
+        assert_eq!(parsed["graph_path"], path.display().to_string());
+        assert_eq!(parsed["loaded_at"], "1970-01-01T00:00:00Z");
+        assert!(parsed["file_modified_at"].as_str().unwrap().ends_with('Z'));
+        assert!(
+            parsed["reload_hint"]
+                .as_str()
+                .unwrap()
+                .contains("changed on disk after load")
+        );
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_format_utc_matches_known_instants() {
+        assert_eq!(handlers::format_utc(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            handlers::format_utc(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            "2023-11-14T22:13:20Z"
+        );
+        assert_eq!(
+            handlers::format_utc(UNIX_EPOCH + Duration::from_secs(1_709_164_800)),
+            "2024-02-29T00:00:00Z"
+        );
     }
 }

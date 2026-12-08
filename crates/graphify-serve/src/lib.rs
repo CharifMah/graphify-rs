@@ -113,7 +113,11 @@ pub fn dfs(
     (visited_vec, edges)
 }
 
-pub fn pick_seeds(graph: &KnowledgeGraph, scored: &[(f64, String)], max_seeds: usize) -> Vec<String> {
+pub fn pick_seeds(
+    graph: &KnowledgeGraph,
+    scored: &[(f64, String)],
+    max_seeds: usize,
+) -> Vec<String> {
     let mut files: HashSet<&str> = HashSet::new();
     let mut seeds: Vec<String> = Vec::new();
     for (_, node_id) in scored {
@@ -130,59 +134,122 @@ pub fn pick_seeds(graph: &KnowledgeGraph, scored: &[(f64, String)], max_seeds: u
     seeds
 }
 
+/// Share of the character budget the node list may take; the rest is kept for
+/// the relationships between the nodes actually listed.
+const NODE_BUDGET_PERCENT: usize = 60;
+
+/// Render one node as a single context line, or `None` when the id is unknown.
+fn node_line(graph: &KnowledgeGraph, node_id: &str) -> Option<String> {
+    let node = graph.get_node(node_id)?;
+    let mut line = format!(
+        "- **{}** [{}] (type: {:?}",
+        node.label, node.id, node.node_type
+    );
+    if let Some(community) = node.community {
+        line.push_str(&format!(", community: {community}"));
+    }
+    line.push_str(&format!(", file: {})\n", node.source_file));
+    Some(line)
+}
+
 /// Convert a subgraph (set of nodes and edges) to a text representation
 /// suitable for LLM context windows.
 ///
-/// Respects a `token_budget` (approximate: 1 token ≈ 4 chars).
+/// Respects a `token_budget` (approximate: 1 token ≈ 4 chars). Nodes arrive in
+/// relevance order: the list keeps the best ones, stops at two thirds of its
+/// share of the budget, then completes itself with the neighbours its edges
+/// point at, so the printed relationships always connect nodes present in the
+/// answer instead of being squeezed out by a long tail of weak matches.
 pub fn subgraph_to_text(
     graph: &KnowledgeGraph,
     nodes: &[String],
     edges: &[(String, String)],
     token_budget: usize,
 ) -> String {
-    let char_budget = token_budget * 4;
-    let mut output = String::with_capacity(char_budget.min(64 * 1024));
+    let char_budget = token_budget.saturating_mul(4).max(1);
+    let node_budget = char_budget * NODE_BUDGET_PERCENT / 100;
 
-    output.push_str(&format!(
-        "=== Knowledge Graph Context ({} nodes, {} edges) ===\n\n",
-        nodes.len(),
-        edges.len()
-    ));
-
-    output.push_str("## Nodes\n\n");
+    let mut listed: HashSet<&str> = HashSet::new();
+    let mut node_lines = String::new();
+    let core_budget = node_budget * 2 / 3;
     for node_id in nodes {
-        if output.len() >= char_budget {
-            output.push_str("\n... (truncated due to token budget)\n");
+        let Some(line) = node_line(graph, node_id) else {
+            continue;
+        };
+        if !listed.is_empty() && node_lines.len() + line.len() > core_budget {
             break;
         }
+        node_lines.push_str(&line);
+        listed.insert(node_id.as_str());
+    }
 
-        if let Some(node) = graph.get_node(node_id) {
-            output.push_str(&format!(
-                "- **{}** [{}] (type: {:?}",
-                node.label, node.id, node.node_type
-            ));
-            if let Some(community) = node.community {
-                output.push_str(&format!(", community: {}", community));
+    let allowed: HashSet<&str> = nodes.iter().map(String::as_str).collect();
+    for (src, tgt) in edges {
+        for endpoint in [src.as_str(), tgt.as_str()] {
+            if listed.contains(endpoint) || !allowed.contains(endpoint) {
+                continue;
             }
-            output.push_str(&format!(", file: {})\n", node.source_file));
+            let Some(line) = node_line(graph, endpoint) else {
+                continue;
+            };
+            if node_lines.len() + line.len() > node_budget {
+                continue;
+            }
+            node_lines.push_str(&line);
+            listed.insert(endpoint);
         }
     }
 
-    if output.len() < char_budget {
-        output.push_str("\n## Relationships\n\n");
+    let mut relation_lines: Vec<String> = Vec::new();
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    for (src, tgt) in edges {
+        if !listed.contains(src.as_str()) || !listed.contains(tgt.as_str()) {
+            continue;
+        }
+        if !seen.insert((src.as_str(), tgt.as_str())) {
+            continue;
+        }
+        let src_label = graph.get_node(src).map(|n| n.label.as_str()).unwrap_or(src);
+        let tgt_label = graph.get_node(tgt).map(|n| n.label.as_str()).unwrap_or(tgt);
+        relation_lines.push(format!("- {} -> {}\n", src_label, tgt_label));
+    }
 
-        let mut seen: HashSet<(&str, &str)> = HashSet::new();
-        for (src, tgt) in edges {
-            if output.len() >= char_budget {
-                output.push_str("\n... (truncated due to token budget)\n");
-                break;
-            }
+    let relations_budget = char_budget.saturating_sub(node_lines.len() + 96);
+    let mut relations_len = 0;
+    let mut relations_kept = 0;
+    for line in &relation_lines {
+        if relations_len + line.len() > relations_budget {
+            break;
+        }
+        relations_len += line.len();
+        relations_kept += 1;
+    }
+    let relations_dropped = relation_lines.len() - relations_kept;
+    relation_lines.truncate(relations_kept);
 
-            if seen.insert((src.as_str(), tgt.as_str())) {
-                let src_label = graph.get_node(src).map(|n| n.label.as_str()).unwrap_or(src);
-                let tgt_label = graph.get_node(tgt).map(|n| n.label.as_str()).unwrap_or(tgt);
-                output.push_str(&format!("- {} -> {}\n", src_label, tgt_label));
-            }
+    let mut output = format!(
+        "=== Knowledge Graph Context ({} of {} nodes, {} of {} edges) ===\n\n## Nodes\n\n",
+        listed.len(),
+        nodes.len(),
+        relations_kept,
+        edges.len()
+    );
+    output.push_str(&node_lines);
+    if listed.len() < nodes.len() {
+        output.push_str("\n... (node list truncated due to token budget)\n");
+    }
+
+    output.push_str("\n## Relationships\n\n");
+    if relation_lines.is_empty() && relations_dropped == 0 {
+        output.push_str("(none among the listed nodes)\n");
+    } else if relation_lines.is_empty() {
+        output.push_str("... (relationships truncated due to token budget)\n");
+    } else {
+        for line in &relation_lines {
+            output.push_str(line);
+        }
+        if relations_dropped > 0 {
+            output.push_str("\n... (relationships truncated due to token budget)\n");
         }
     }
 
@@ -454,11 +521,11 @@ pub fn all_simple_paths(
         if result.len() >= MAX_PATHS {
             break;
         }
-        if current == target && path.len() > 1 {
-            result.push(path);
+        if path.len() > max_length + 1 {
             continue;
         }
-        if path.len() > max_length + 1 {
+        if current == target && path.len() > 1 {
+            result.push(path);
             continue;
         }
 
@@ -647,9 +714,7 @@ mod tests {
         let total = endpoints.len();
         let missing = endpoints
             .iter()
-            .filter(|(src, tgt, _)| {
-                graph.get_node(src).is_none() || graph.get_node(tgt).is_none()
-            })
+            .filter(|(src, tgt, _)| graph.get_node(src).is_none() || graph.get_node(tgt).is_none())
             .count();
         println!(
             "nodes={} edges={} endpoints={} missing={}",
@@ -810,6 +875,30 @@ mod tests {
         ];
         let text = subgraph_to_text(&g, &nodes, &edges, 10);
         assert!(text.contains("truncated") || text.len() < 200);
+    }
+
+    #[test]
+    fn subgraph_to_text_prints_relations_between_listed_nodes_only() {
+        let g = make_test_graph();
+        let nodes = vec!["auth".to_string(), "user".to_string()];
+        let edges = vec![
+            ("auth".to_string(), "user".to_string()),
+            ("auth".to_string(), "db".to_string()),
+        ];
+        let text = subgraph_to_text(&g, &nodes, &edges, 1000);
+
+        assert!(
+            text.contains("- AuthService -> UserManager"),
+            "the edge inside the listed nodes must be printed: {text}"
+        );
+        assert!(
+            !text.contains("-> Database"),
+            "the edge leaving the listed nodes must not be printed: {text}"
+        );
+        assert!(
+            text.contains("(2 of 2 nodes, 1 of 2 edges)"),
+            "the header counts what is listed and what is printed: {text}"
+        );
     }
 
     #[test]

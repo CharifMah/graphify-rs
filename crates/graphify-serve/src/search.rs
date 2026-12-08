@@ -69,8 +69,61 @@ pub struct SearchIndex {
     doc_freq: HashMap<String, usize>,
     /// token -> stemmed token
     stems: HashMap<String, String>,
+    /// node_id -> label segments and compact form, for the name bonuses
+    names: HashMap<String, NameInfo>,
     node_count: usize,
 }
+
+/// A node label prepared for name matching: its camelCase/snake_case segments
+/// and its alphanumeric compact form, so `CullMeshes()`, `cull_meshes` and
+/// `cullmeshes` compare equal.
+struct NameInfo {
+    segments: Vec<String>,
+    compact: String,
+}
+
+impl NameInfo {
+    fn new(label: &str) -> Self {
+        Self {
+            segments: tokenize(label),
+            compact: compact(label),
+        }
+    }
+
+    /// The label *is* the term once case, separators and call parentheses drop.
+    fn matches_exactly(&self, term: &str) -> bool {
+        let term = compact(term);
+        term.len() >= 3 && self.compact == term
+    }
+
+    /// The label carries the term as a camelCase or snake_case word, or as a
+    /// compact run inside one of its words.
+    fn contains_term(&self, term: &str) -> bool {
+        if term.len() < 3 {
+            return false;
+        }
+        if self.segments.iter().any(|segment| segment == term) {
+            return true;
+        }
+        let term = compact(term);
+        term.len() >= 4 && self.compact.contains(&term)
+    }
+}
+
+/// Keep letters and digits only, lowercased.
+fn compact(text: &str) -> String {
+    text.chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// A symbol named exactly like the query outranks everything that only shares
+/// its words, including a hub with far more edges.
+const EXACT_NAME_BONUS: f64 = 8.0;
+/// A symbol carrying the query term inside its camelCase or snake_case name
+/// outranks a node that merely mentions it in a sentence-like label.
+const CONTAINED_NAME_BONUS: f64 = 3.0;
 
 impl SearchIndex {
     /// Build the inverted index from a knowledge graph.
@@ -84,6 +137,7 @@ impl SearchIndex {
     /// rewarding nodes whose token appears in multiple fields.
     pub fn build(graph: &KnowledgeGraph) -> Self {
         let mut index: HashMap<String, Vec<(String, f64)>> = HashMap::new();
+        let mut names: HashMap<String, NameInfo> = HashMap::new();
 
         for node_id in graph.node_ids() {
             let Some(node) = graph.get_node(&node_id) else {
@@ -105,6 +159,7 @@ impl SearchIndex {
             insert(&node.label, 2.0);
             insert(&node.id, 1.0);
             insert(&node.source_file, 0.5);
+            names.insert(node_id.clone(), NameInfo::new(&node.label));
         }
 
         let mut doc_freq: HashMap<String, usize> = HashMap::with_capacity(index.len());
@@ -114,13 +169,13 @@ impl SearchIndex {
             ids.dedup();
             doc_freq.insert(token.clone(), ids.len());
         }
-        let stems: HashMap<String, String> =
-            index.keys().map(|t| (t.clone(), stem(t))).collect();
+        let stems: HashMap<String, String> = index.keys().map(|t| (t.clone(), stem(t))).collect();
 
         SearchIndex {
             index,
             doc_freq,
             stems,
+            names,
             node_count: graph.node_count(),
         }
     }
@@ -130,8 +185,9 @@ impl SearchIndex {
     /// Terms are tokenized, stop words are dropped, and each token is matched
     /// against the vocabulary using exact, stem and prefix matching weighted by
     /// its inverse document frequency. Rare tokens decide the ranking, nodes
-    /// matching several query tokens are boosted by coverage, and results come
-    /// back sorted by descending score.
+    /// matching several query tokens are boosted by coverage, a node named after
+    /// the query is boosted hard, and results come back sorted by descending
+    /// score.
     pub fn search(&self, terms: &[String]) -> Vec<(f64, String)> {
         let raw: Vec<String> = terms.iter().flat_map(|t| tokenize(t)).collect();
         if raw.is_empty() {
@@ -186,12 +242,14 @@ impl SearchIndex {
         }
 
         let query_len = query.len() as f64;
+        let joined = query.join(" ");
         let mut results: Vec<(f64, String)> = scores
             .into_iter()
             .map(|(node_id, score)| {
                 let hits = matched.get(&node_id).copied().unwrap_or(1) as f64;
                 let coverage = 0.4 + 0.6 * (hits / query_len).min(1.0);
-                (score * coverage, node_id)
+                let bonus = self.name_bonus(&node_id, &query, &joined);
+                (score * coverage * bonus, node_id)
             })
             .collect();
         results.sort_by(|a, b| {
@@ -201,37 +259,296 @@ impl SearchIndex {
         });
         results
     }
+
+    /// Multiplier rewarding a node whose own name answers the query: the label
+    /// equals the term, or the whole query once joined, or carries it as a
+    /// camelCase/snake_case word.
+    fn name_bonus(&self, node_id: &str, terms: &[String], joined: &str) -> f64 {
+        let Some(name) = self.names.get(node_id) else {
+            return 1.0;
+        };
+        if name.matches_exactly(joined) || terms.iter().any(|term| name.matches_exactly(term)) {
+            return EXACT_NAME_BONUS;
+        }
+        if terms.iter().any(|term| name.contains_term(term)) {
+            return CONTAINED_NAME_BONUS;
+        }
+        1.0
+    }
 }
 
 /// Function words and generic development vocabulary that carry no signal.
 const STOP_WORDS: &[&str] = &[
-    "the", "a", "an", "and", "or", "but", "if", "then", "than", "that", "this", "these",
-    "those", "with", "without", "from", "into", "onto", "for", "per", "via", "about", "over",
-    "under", "between", "through", "during", "before", "after", "above", "below", "when",
-    "where", "while", "what", "which", "who", "whom", "whose", "how", "why", "does", "did",
-    "do", "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "can",
-    "could", "should", "would", "will", "shall", "may", "might", "must", "not", "no", "yes",
-    "any", "all", "some", "each", "every", "both", "few", "more", "most", "other", "same",
-    "such", "only", "own", "just", "also", "there", "here", "its", "it", "they", "them",
-    "their", "we", "our", "you", "your", "i", "me", "my", "he", "she", "his", "her",
-    "code", "codes", "file", "files", "source", "sources", "work", "works", "working",
-    "use", "uses", "used", "using", "call", "calls", "called", "calling", "thing", "things",
-    "part", "parts", "way", "ways", "get", "gets", "make", "makes", "made",
-    "function", "functions", "method", "methods", "module", "modules", "class", "classes",
-    "type", "types", "struct", "structs", "enum", "trait", "traits", "impl", "implement",
-    "implementation", "implemented", "defines", "defined", "define", "definition", "declared",
-    "located", "find", "finds", "found", "show", "shows", "tell", "tells", "give",
-    "gives", "look", "looks", "want", "wants", "need", "needs", "please",
-    "le", "la", "les", "un", "une", "des", "du", "de", "au", "aux", "et", "ou", "où",
-    "qui", "que", "quoi", "quel", "quelle", "quels", "quelles", "dans", "sur", "sous",
-    "par", "pour", "avec", "sans", "vers", "chez", "entre", "est", "sont", "être", "été",
-    "a", "as", "ont", "avoir", "comment", "pourquoi", "quand", "combien", "fait", "faire",
-    "faites", "trouve", "trouver", "montre", "donne", "donner", "utilise", "utiliser",
-    "appelle", "appeler", "appelé", "sert", "servir", "fonction", "fonctions", "méthode",
-    "méthodes", "fichier", "fichiers", "module", "modules", "classe", "classes", "type",
-    "types", "code", "codes", "ce", "cet", "cette", "ces", "son", "sa", "ses", "leur",
-    "leurs", "il", "elle", "ils", "elles", "on", "nous", "vous", "je", "tu", "se", "s",
-    "ne", "pas", "plus", "moins", "très", "tout", "tous", "toute", "toutes", "même",
+    "the",
+    "a",
+    "an",
+    "and",
+    "or",
+    "but",
+    "if",
+    "then",
+    "than",
+    "that",
+    "this",
+    "these",
+    "those",
+    "with",
+    "without",
+    "from",
+    "into",
+    "onto",
+    "for",
+    "per",
+    "via",
+    "about",
+    "over",
+    "under",
+    "between",
+    "through",
+    "during",
+    "before",
+    "after",
+    "above",
+    "below",
+    "when",
+    "where",
+    "while",
+    "what",
+    "which",
+    "who",
+    "whom",
+    "whose",
+    "how",
+    "why",
+    "does",
+    "did",
+    "do",
+    "is",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "being",
+    "has",
+    "have",
+    "had",
+    "can",
+    "could",
+    "should",
+    "would",
+    "will",
+    "shall",
+    "may",
+    "might",
+    "must",
+    "not",
+    "no",
+    "yes",
+    "any",
+    "all",
+    "some",
+    "each",
+    "every",
+    "both",
+    "few",
+    "more",
+    "most",
+    "other",
+    "same",
+    "such",
+    "only",
+    "own",
+    "just",
+    "also",
+    "there",
+    "here",
+    "its",
+    "it",
+    "they",
+    "them",
+    "their",
+    "we",
+    "our",
+    "you",
+    "your",
+    "i",
+    "me",
+    "my",
+    "he",
+    "she",
+    "his",
+    "her",
+    "code",
+    "codes",
+    "file",
+    "files",
+    "source",
+    "sources",
+    "work",
+    "works",
+    "working",
+    "use",
+    "uses",
+    "used",
+    "using",
+    "call",
+    "calls",
+    "called",
+    "calling",
+    "thing",
+    "things",
+    "part",
+    "parts",
+    "way",
+    "ways",
+    "get",
+    "gets",
+    "make",
+    "makes",
+    "made",
+    "function",
+    "functions",
+    "method",
+    "methods",
+    "module",
+    "modules",
+    "class",
+    "classes",
+    "type",
+    "types",
+    "struct",
+    "structs",
+    "enum",
+    "trait",
+    "traits",
+    "impl",
+    "implement",
+    "implementation",
+    "implemented",
+    "defines",
+    "defined",
+    "define",
+    "definition",
+    "declared",
+    "located",
+    "find",
+    "finds",
+    "found",
+    "show",
+    "shows",
+    "tell",
+    "tells",
+    "give",
+    "gives",
+    "look",
+    "looks",
+    "want",
+    "wants",
+    "need",
+    "needs",
+    "please",
+    "le",
+    "la",
+    "les",
+    "un",
+    "une",
+    "des",
+    "du",
+    "de",
+    "au",
+    "aux",
+    "et",
+    "ou",
+    "où",
+    "qui",
+    "que",
+    "quoi",
+    "quel",
+    "quelle",
+    "quels",
+    "quelles",
+    "dans",
+    "sur",
+    "sous",
+    "par",
+    "pour",
+    "avec",
+    "sans",
+    "vers",
+    "chez",
+    "entre",
+    "est",
+    "sont",
+    "être",
+    "été",
+    "a",
+    "as",
+    "ont",
+    "avoir",
+    "comment",
+    "pourquoi",
+    "quand",
+    "combien",
+    "fait",
+    "faire",
+    "faites",
+    "trouve",
+    "trouver",
+    "montre",
+    "donne",
+    "donner",
+    "utilise",
+    "utiliser",
+    "appelle",
+    "appeler",
+    "appelé",
+    "sert",
+    "servir",
+    "fonction",
+    "fonctions",
+    "méthode",
+    "méthodes",
+    "fichier",
+    "fichiers",
+    "module",
+    "modules",
+    "classe",
+    "classes",
+    "type",
+    "types",
+    "code",
+    "codes",
+    "ce",
+    "cet",
+    "cette",
+    "ces",
+    "son",
+    "sa",
+    "ses",
+    "leur",
+    "leurs",
+    "il",
+    "elle",
+    "ils",
+    "elles",
+    "on",
+    "nous",
+    "vous",
+    "je",
+    "tu",
+    "se",
+    "s",
+    "ne",
+    "pas",
+    "plus",
+    "moins",
+    "très",
+    "tout",
+    "tous",
+    "toute",
+    "toutes",
+    "même",
 ];
 
 fn is_stop_word(token: &str) -> bool {
@@ -241,8 +558,8 @@ fn is_stop_word(token: &str) -> bool {
 /// Light English suffix stripping, conservative enough to keep short tokens intact.
 fn stem(token: &str) -> String {
     const SUFFIXES: &[&str] = &[
-        "ations", "ation", "ements", "ement", "ities", "ity", "ings", "ing", "ions", "ion",
-        "ies", "ed", "es", "s",
+        "ations", "ation", "ements", "ement", "ities", "ity", "ings", "ing", "ions", "ion", "ies",
+        "ed", "es", "s",
     ];
     for suffix in SUFFIXES {
         if let Some(base) = token.strip_suffix(suffix) {
@@ -293,11 +610,12 @@ fn shares_a_stem(left: &str, right: &str) -> bool {
     prefix >= 5 && prefix * 10 >= shortest * 6
 }
 
-/// Prefer symbols over structural nodes: imports and modules must not outrank
-/// the functions and types they mention.
+/// Prefer symbols over structural nodes: imports, files and modules have no
+/// name of their own and would otherwise drown the functions and types they
+/// mention, because their labels are long token lists and their degree is high.
 fn type_factor(node: &GraphNode) -> f64 {
     if node.id.contains("_import_") {
-        return 0.25;
+        return 0.05;
     }
     match node.node_type {
         NodeType::Function
@@ -308,8 +626,8 @@ fn type_factor(node: &GraphNode) -> f64 {
         | NodeType::Trait
         | NodeType::Interface
         | NodeType::Constant => 1.0,
-        NodeType::File => 0.7,
-        NodeType::Module | NodeType::Namespace | NodeType::Package => 0.6,
+        NodeType::File => 0.15,
+        NodeType::Module | NodeType::Namespace | NodeType::Package => 0.5,
         _ => 0.8,
     }
 }
@@ -794,6 +1112,108 @@ mod tests {
         assert!(
             results.is_empty(),
             "a question made only of stop words matches nothing, got {results:?}"
+        );
+    }
+
+    fn connect(graph: &mut KnowledgeGraph, source: &str, target: &str) {
+        use graphify_core::confidence::Confidence;
+        use graphify_core::model::GraphEdge;
+
+        graph
+            .add_edge(GraphEdge {
+                source: source.into(),
+                target: target.into(),
+                relation: "calls".into(),
+                confidence: Confidence::Extracted,
+                confidence_score: 1.0,
+                source_file: "test.rs".into(),
+                source_location: None,
+                weight: 1.0,
+                provenance: None,
+                extra: HashMap::new(),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn exact_label_outranks_a_highly_connected_import() {
+        let mut g = KnowledgeGraph::new();
+        g.add_node(make_typed_node(
+            "crates_culling_readout_rs_cullingreadout",
+            "CullingReadout",
+            "crates/culling/readout.rs",
+            NodeType::Struct,
+        ))
+        .unwrap();
+        g.add_node(make_typed_node(
+            "crates_culling_readout_rs_import_genesia_culling",
+            "genesia::culling::{CullingReadout, CullingReadouts}",
+            "crates/culling/readout.rs",
+            NodeType::Module,
+        ))
+        .unwrap();
+        for index in 0..40 {
+            let id = format!("filler_{index}");
+            let label = format!("Filler{index}");
+            g.add_node(make_typed_node(
+                &id,
+                &label,
+                "src/filler.rs",
+                NodeType::Function,
+            ))
+            .unwrap();
+            connect(
+                &mut g,
+                "crates_culling_readout_rs_import_genesia_culling",
+                &id,
+            );
+        }
+
+        let idx = SearchIndex::build(&g);
+        let results = idx.search(&["culling".to_string(), "readout".to_string()]);
+
+        assert_eq!(
+            results[0].1, "crates_culling_readout_rs_cullingreadout",
+            "an exact name must beat an import that matches every query word, got {results:?}"
+        );
+    }
+
+    #[test]
+    fn exact_label_outranks_a_more_connected_longer_label() {
+        let mut g = KnowledgeGraph::new();
+        g.add_node(make_typed_node(
+            "cullingreadout",
+            "CullingReadout",
+            "crates/culling/readout.rs",
+            NodeType::Struct,
+        ))
+        .unwrap();
+        g.add_node(make_typed_node(
+            "culling_readout_pipeline",
+            "CullingReadoutPipeline",
+            "crates/culling/pipeline.rs",
+            NodeType::Struct,
+        ))
+        .unwrap();
+        for index in 0..60 {
+            let id = format!("filler_{index}");
+            let label = format!("Filler{index}");
+            g.add_node(make_typed_node(
+                &id,
+                &label,
+                "src/filler.rs",
+                NodeType::Function,
+            ))
+            .unwrap();
+            connect(&mut g, "culling_readout_pipeline", &id);
+        }
+
+        let idx = SearchIndex::build(&g);
+        let results = idx.search(&["culling".to_string(), "readout".to_string()]);
+
+        assert_eq!(
+            results[0].1, "cullingreadout",
+            "the exact name must beat a more connected label that only contains it, got {results:?}"
         );
     }
 }

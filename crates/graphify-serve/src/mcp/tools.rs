@@ -25,7 +25,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "get_node",
-            "description": "Get details of a specific node by its ID, including label, type, source file, community, and its neighbors (bounded by limit, with the total count).",
+            "description": "Get details of a specific node by its ID, including label, type, source file, community, and its neighbors (bounded by limit, with the total count). On an unknown ID, the error suggests the full IDs whose name ends with the given one.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -44,7 +44,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "get_neighbors",
-            "description": "Get all neighbors of a node up to a given depth.",
+            "description": "Get all neighbors of a node up to a given depth. On an unknown ID, the error suggests the full IDs whose name ends with the given one.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -111,7 +111,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "graph_stats",
-            "description": "Get overall graph statistics: node count, edge count, community count, degree stats.",
+            "description": "Get overall graph statistics: node count, edge count, community count, degree stats, plus graph_path, loaded_at, file_modified_at and a stale flag whose reload_hint tells whether the answer follows the file on disk.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -165,7 +165,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "find_all_paths",
-            "description": "Find all simple paths between two nodes up to a maximum length.",
+            "description": "Find simple paths between two nodes, up to max_length edges. Returns at most max_paths paths and stops before budget_bytes of JSON; each path reports its node list and its edge count. The search itself stops at 50 paths.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -181,6 +181,16 @@ pub(crate) fn tool_definitions() -> Value {
                         "type": "number",
                         "description": "Maximum path length in edges (default: 4)",
                         "default": 4
+                    },
+                    "max_paths": {
+                        "type": "integer",
+                        "description": "Maximum number of paths returned (default: 20); the search itself stops at 50 paths",
+                        "default": 20
+                    },
+                    "budget_bytes": {
+                        "type": "integer",
+                        "description": "Approximate maximum serialized size of the returned paths, in bytes (default: 8000)",
+                        "default": 8000
                     }
                 },
                 "required": ["source", "target"]
@@ -291,13 +301,18 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "find_similar",
-            "description": "Find structurally similar symbol pairs by neighbour overlap (Jaccard of what each symbol calls or uses). Files, imports, test helpers and nodes with fewer than 3 edges are excluded, at least 2 shared neighbours are required, and the answer reports how many nodes survived the filters. Use it to spot possible duplicate or redundant code.",
+            "description": "Find structurally similar symbol pairs by neighbour overlap (Jaccard of what each symbol calls or uses). Files, imports, test helpers and nodes with fewer than 3 edges are excluded, at least 2 shared neighbours are required, and pairs whose two symbols live in the same source file are skipped by default (they mostly repeat their module's imports). The answer reports how many nodes survived the filters and how many same-file pairs were skipped. Use it to spot possible duplicate or redundant code.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "top_n": {
                         "type": "number",
                         "description": "Number of similar pairs to return (default: 10)"
+                    },
+                    "include_same_file": {
+                        "type": "boolean",
+                        "description": "Keep pairs whose two symbols live in the same source file (default: false)",
+                        "default": false
                     }
                 }
             }

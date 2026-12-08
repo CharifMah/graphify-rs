@@ -29,10 +29,28 @@ pub struct SimilarityScan {
     pub nodes_filtered: usize,
     pub candidates_scanned: usize,
     pub pairs_above_threshold: usize,
+    pub pairs_same_file_skipped: usize,
 }
 
 /// Scan the graph and return its most similar symbol pairs.
+///
+/// Pairs whose two symbols live in the same source file are left out by
+/// default: two neighbouring functions of one module mostly repeat the imports
+/// and helpers of that module, which says nothing about duplication across the
+/// codebase. Use [`find_similar_with`] to keep them.
 pub fn find_similar(graph: &KnowledgeGraph, top_n: usize) -> SimilarityScan {
+    find_similar_with(graph, top_n, false)
+}
+
+/// Scan the graph and return its most similar symbol pairs.
+///
+/// `include_same_file` keeps pairs coming from the same source file; otherwise
+/// they are dropped and counted in [`SimilarityScan::pairs_same_file_skipped`].
+pub fn find_similar_with(
+    graph: &KnowledgeGraph,
+    top_n: usize,
+    include_same_file: bool,
+) -> SimilarityScan {
     let (candidates, nodes_filtered) = similarity_candidates(graph);
     let mut scan = SimilarityScan {
         nodes_total: graph.node_count(),
@@ -68,6 +86,11 @@ pub fn find_similar(graph: &KnowledgeGraph, top_n: usize) -> SimilarityScan {
     }
 
     scan.pairs_above_threshold = scored.len();
+    if !include_same_file {
+        let before = scored.len();
+        scored.retain(|(_, _, i, j)| !share_source_file(graph, &candidates[*i], &candidates[*j]));
+        scan.pairs_same_file_skipped = before - scored.len();
+    }
     scored.sort_by(|a, b| {
         b.0.partial_cmp(&a.0)
             .unwrap_or(Ordering::Equal)
@@ -89,6 +112,14 @@ pub fn find_similar(graph: &KnowledgeGraph, top_n: usize) -> SimilarityScan {
         })
         .collect();
     scan
+}
+
+/// True when both symbols live in the same non-empty source file.
+fn share_source_file(graph: &KnowledgeGraph, a: &str, b: &str) -> bool {
+    match (graph.get_node(a), graph.get_node(b)) {
+        (Some(a), Some(b)) => !a.source_file.is_empty() && a.source_file == b.source_file,
+        _ => false,
+    }
 }
 
 /// Embedding candidates: comparable symbols, most connected first.
@@ -185,7 +216,7 @@ mod tests {
     fn build_graph() -> KnowledgeGraph {
         let mut kg = KnowledgeGraph::new();
         for id in ["a", "b", "c", "d", "e"] {
-            add_node(&mut kg, id, NodeType::Function, "src/a.rs");
+            add_node(&mut kg, id, NodeType::Function, &format!("src/{id}.rs"));
         }
         for target in ["c", "d", "e"] {
             add_edge(&mut kg, "a", target);
@@ -258,6 +289,39 @@ mod tests {
         assert_eq!(scan.nodes_filtered, 5);
         assert_eq!(scan.candidates_scanned, 5);
         assert!(scan.pairs_above_threshold >= scan.pairs.len());
+    }
+
+    #[test]
+    fn same_file_pairs_are_skipped_by_default_and_counted() {
+        let mut kg = build_graph();
+        add_node(&mut kg, "twin_left", NodeType::Function, "src/twins.rs");
+        add_node(&mut kg, "twin_right", NodeType::Function, "src/twins.rs");
+        for target in ["c", "d", "e"] {
+            add_edge(&mut kg, "twin_left", target);
+            add_edge(&mut kg, "twin_right", target);
+        }
+
+        let scan = find_similar(&kg, 10);
+        assert_eq!(scan.pairs_same_file_skipped, 1);
+        assert!(
+            !scan
+                .pairs
+                .iter()
+                .any(|p| p.node_a == "twin_left" && p.node_b == "twin_right"),
+            "a pair from one source file must be dropped by default, got {:?}",
+            scan.pairs
+        );
+
+        let kept = find_similar_with(&kg, 10, true);
+        assert_eq!(kept.pairs_same_file_skipped, 0);
+        assert_eq!(kept.pairs_above_threshold, scan.pairs_above_threshold);
+        assert!(
+            kept.pairs
+                .iter()
+                .any(|p| p.node_a == "twin_left" && p.node_b == "twin_right"),
+            "include_same_file keeps the pair, got {:?}",
+            kept.pairs
+        );
     }
 
     #[test]
