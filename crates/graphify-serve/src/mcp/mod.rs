@@ -838,7 +838,7 @@ mod tests {
         assert!(resp["result"]["isError"].as_bool().unwrap_or(false));
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(
-            text.starts_with("Node not found: CullingDebugViewModels. Did you mean: "),
+            text.starts_with("Node not found: CullingDebugViewModels. 3 nodes end with "),
             "unexpected message: {text}"
         );
         assert!(
@@ -870,7 +870,7 @@ mod tests {
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(
             text.starts_with(
-                "Node not found: cullingdebugviewmodels. Did you mean: crates_b_src_mod_rs_cullingdebugviewmodels"
+                "Node not found: cullingdebugviewmodels. 3 nodes end with 'cullingdebugviewmodels'"
             ),
             "unexpected message: {text}"
         );
@@ -886,10 +886,50 @@ mod tests {
         });
         let resp = dispatch(&g, &idx, &req).unwrap();
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
-        assert_eq!(
-            text,
-            "Node not found: CullingDebugViewModels. ids look like crates_<crate>_src_<module>_rs_<symbol>; use query_graph with a bare name to find one"
+        assert!(
+            text.starts_with("No node matches 'CullingDebugViewModels'"),
+            "unexpected message: {text}"
         );
+        assert!(
+            text.contains("do not retry this call"),
+            "the message must stop the retry loop: {text}"
+        );
+    }
+
+    #[test]
+    fn test_get_node_resolves_a_unique_bare_name() {
+        let mut g = KnowledgeGraph::new();
+        g.add_node(make_node("crates_a_src_mod_rs_uniquefoo", "UniqueFoo", None))
+            .unwrap();
+        g.add_node(make_node("crates_a_src_mod_rs_otherthing", "OtherThing", None))
+            .unwrap();
+        let idx = test_index(&g);
+        let req = json!({
+            "jsonrpc": "2.0", "method": "tools/call", "id": 33,
+            "params": {"name": "get_node", "arguments": {"node_id": "uniquefoo"}}
+        });
+        let resp = dispatch(&g, &idx, &req).unwrap();
+        assert_ne!(resp["result"]["isError"].as_bool(), Some(true));
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("crates_a_src_mod_rs_uniquefoo"), "{text}");
+        assert!(text.contains("UniqueFoo"), "{text}");
+    }
+
+    #[test]
+    fn test_get_node_names_the_nearest_symbols_on_a_typo() {
+        let mut g = KnowledgeGraph::new();
+        g.add_node(make_node("crates_a_src_mod_rs_uniquefoo", "UniqueFoo", None))
+            .unwrap();
+        let idx = test_index(&g);
+        let req = json!({
+            "jsonrpc": "2.0", "method": "tools/call", "id": 34,
+            "params": {"name": "get_node", "arguments": {"node_id": "UniqueFooX"}}
+        });
+        let resp = dispatch(&g, &idx, &req).unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("No node matches 'UniqueFooX'"), "{text}");
+        assert!(text.contains("Nearest names"), "{text}");
+        assert!(text.contains("uniquefoo"), "{text}");
     }
 
     #[test]

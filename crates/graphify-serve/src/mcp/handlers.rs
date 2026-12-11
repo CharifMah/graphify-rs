@@ -114,17 +114,32 @@ pub(crate) fn handle_query_graph(
     tool_result_text(&text)
 }
 
-/// Resolve a node id, or return the tool error that lists the full ids
-/// ending with the name the caller gave.
+/// Resolve a node id from a full id, a bare symbol name or a file stem.
 ///
 /// Ids are `crates_<crate>_src_<module>_rs_<symbol>`, so a bare symbol name
-/// never matches; the suggestions turn a dead end into a usable id.
+/// never matches exactly. A name that designates exactly one node resolves to
+/// it; an ambiguous name returns the candidate ids, ranked by degree; an
+/// unknown name says so and lists the nearest names, because the graph is a
+/// snapshot of the current sources and removed symbols leave no node at all.
 pub(crate) fn resolve_node_id(graph: &KnowledgeGraph, node_id: &str) -> Result<String, Value> {
     if graph.get_node(node_id).is_some() {
         return Ok(node_id.to_string());
     }
 
-    let lName = node_id.to_lowercase();
+    let lWanted = node_id.trim().trim_end_matches("()").trim();
+    let lName = lWanted.to_lowercase();
+    if lName.is_empty() {
+        return Err(tool_result_error("Missing required parameter: node_id"));
+    }
+
+    if let Some(lExact) = graph
+        .node_ids()
+        .into_iter()
+        .find(|id| id.eq_ignore_ascii_case(lWanted))
+    {
+        return Ok(lExact);
+    }
+
     let lSymbolSuffix = format!("_{lName}");
     let lFileSuffix = format!("_{lName}_rs");
     let mut candidates: Vec<(usize, String)> = graph
@@ -137,23 +152,75 @@ pub(crate) fn resolve_node_id(graph: &KnowledgeGraph, node_id: &str) -> Result<S
         .map(|id| (graph.degree(&id), id))
         .collect();
 
-    if candidates.is_empty() {
+    if candidates.len() == 1 {
+        return Ok(candidates.remove(0).1);
+    }
+
+    if !candidates.is_empty() {
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.truncate(SUGGESTION_LIMIT);
+        let suggestions = candidates
+            .iter()
+            .map(|(degree, id)| format!("{id} (degree {degree})"))
+            .collect::<Vec<_>>()
+            .join(", ");
         return Err(tool_result_error(&format!(
-            "Node not found: {node_id}. ids look like crates_<crate>_src_<module>_rs_<symbol>; use query_graph with a bare name to find one"
+            "Node not found: {node_id}. {n} nodes end with '{lName}'; call again with one full id: {suggestions}",
+            n = candidates.len()
         )));
     }
 
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    candidates.truncate(SUGGESTION_LIMIT);
-    let suggestions = candidates
-        .iter()
-        .map(|(degree, id)| format!("{id} (degree {degree})"))
-        .collect::<Vec<_>>()
-        .join(", ");
-
+    let lNearest = NearestNames(graph, &lName, SUGGESTION_LIMIT);
+    let lHint = if lNearest.is_empty() {
+        String::new()
+    } else {
+        format!(" Nearest names in the current sources: {}.", lNearest.join(", "))
+    };
     Err(tool_result_error(&format!(
-        "Node not found: {node_id}. Did you mean: {suggestions}"
+        "No node matches '{node_id}' ({lName}). The graph is a snapshot of the current sources, so a removed or renamed symbol has no node: do not retry this call.{lHint}"
     )))
+}
+
+fn Levenshtein(pA: &str, pB: &str) -> usize {
+    let lA: Vec<char> = pA.chars().collect();
+    let lB: Vec<char> = pB.chars().collect();
+    let mut lRow: Vec<usize> = (0..=lB.len()).collect();
+    for (i, c) in lA.iter().enumerate() {
+        let mut lDiag = lRow[0];
+        lRow[0] = i + 1;
+        for (j, d) in lB.iter().enumerate() {
+            let lAbove = lRow[j + 1];
+            let lCost = if c == d { 0 } else { 1 };
+            lRow[j + 1] = (lRow[j + 1] + 1).min(lRow[j] + 1).min(lDiag + lCost);
+            lDiag = lAbove;
+        }
+    }
+    lRow[lB.len()]
+}
+
+fn NearestNames(pGraph: &KnowledgeGraph, pName: &str, pLimit: usize) -> Vec<String> {
+    let lLength = pName.chars().count();
+    let mut lScored: Vec<(usize, String)> = pGraph
+        .node_ids()
+        .into_iter()
+        .filter_map(|id| {
+            let lSymbol = id.rsplit("_rs_").next().unwrap_or(&id);
+            let lLower = lSymbol.to_lowercase();
+            let lGap = lLower.chars().count().abs_diff(lLength);
+            if lGap > 4 {
+                return None;
+            }
+            let lScore = Levenshtein(pName, &lLower);
+            (lScore <= lLength / 2 + 1).then_some((lScore, id))
+        })
+        .collect();
+    lScored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    lScored.dedup_by(|a, b| a.1 == b.1);
+    lScored.truncate(pLimit);
+    lScored
+        .into_iter()
+        .map(|(_, id)| id.rsplit("_rs_").next().unwrap_or(&id).to_string())
+        .collect()
 }
 
 pub(crate) fn handle_get_node(graph: &KnowledgeGraph, args: &Value) -> Value {
