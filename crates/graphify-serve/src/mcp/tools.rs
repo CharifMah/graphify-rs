@@ -345,6 +345,110 @@ pub(crate) fn tool_definitions() -> Value {
                 },
                 "required": ["task"]
             }
+        },
+        {
+            "name": "systems_in_schedule",
+            "description": "List the systems registered in one Bevy schedule (Update, FixedUpdate, ...). Each entry carries the system id and label plus its run conditions (gated_by) and its sets (in_set), one line per system. The total is always reported, limit only truncates the answer.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "schedule": {
+                        "type": "string",
+                        "description": "Schedule label or id (e.g. 'Update' or 'schedule:Update')"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum systems returned (default: 200); the total is always reported",
+                        "default": 200
+                    }
+                },
+                "required": ["schedule"]
+            }
+        },
+        {
+            "name": "systems_gated_by",
+            "description": "List the systems and sets gated by a run condition, matched case-insensitively as a substring of the condition label (e.g. 'HasBatches'). Answers which systems pay that condition and through which set. The total is always reported.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "condition": {
+                        "type": "string",
+                        "description": "Substring of the condition label (e.g. 'HasBatches')"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum systems and sets returned (default: 200); the total is always reported",
+                        "default": 200
+                    }
+                },
+                "required": ["condition"]
+            }
+        },
+        {
+            "name": "set_members",
+            "description": "List the systems in one SystemSet, matched by suffix on the set id or label (e.g. 'SystemesDePartie::SurLaPlanete'), with the set's own condition (set_gated_by) and the schedules involved (registered_in).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "set": {
+                        "type": "string",
+                        "description": "Suffix of the set id or label (e.g. 'SystemesDePartie::SurLaPlanete')"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum member systems returned (default: 200); the total is always reported",
+                        "default": 200
+                    }
+                },
+                "required": ["set"]
+            }
+        },
+        {
+            "name": "conditions_in_schedule",
+            "description": "Rank the run conditions present in one schedule by how many of its systems they gate, highest first, with the set count each one also gates. This is the list of conditions paid inside the schedule.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "schedule": {
+                        "type": "string",
+                        "description": "Schedule label or id (e.g. 'Update' or 'schedule:Update')"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum conditions returned (default: 50); the total is always reported",
+                        "default": 50
+                    }
+                },
+                "required": ["schedule"]
+            }
+        },
+        {
+            "name": "schedule_summary",
+            "description": "Compact summary of one schedule: system count, set count, distinct condition count, the 10 most shared conditions and the 10 most populated sets. Fits in one screen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "schedule": {
+                        "type": "string",
+                        "description": "Schedule label or id (e.g. 'Update' or 'schedule:Update')"
+                    }
+                },
+                "required": ["schedule"]
+            }
+        },
+        {
+            "name": "refresh_graph",
+            "description": "Rebuild the served graph from the indexed repository's sources, wait for the rebuild, then reload the graph in memory. Runs tools/graphe/rafraichir.sh when the repository ships one, else this binary's build command. Refuses with 'rebuild already running' while another rebuild holds the lock.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "full": {
+                        "type": "boolean",
+                        "description": "Full rebuild, the only mode (default: true)",
+                        "default": true
+                    }
+                }
+            }
         }
     ])
 }

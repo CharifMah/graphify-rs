@@ -3,7 +3,10 @@
 //! Implements JSON-RPC 2.0 over stdio for AI coding assistant integration.
 //! Protocol spec: <https://modelcontextprotocol.io/>
 
+mod ecs;
+mod freshness;
 mod handlers;
+mod rebuild;
 mod tools;
 
 use std::io::{self, BufRead, Write};
@@ -70,10 +73,79 @@ fn dispatch_tools_call(
         "smart_summary" => handlers::handle_smart_summary(graph, args),
         "find_similar" => handlers::handle_find_similar(graph, args),
         "explore" => handlers::handle_explore(graph, index, args),
+        "systems_in_schedule" => ecs::handle_systems_in_schedule(graph, args),
+        "systems_gated_by" => ecs::handle_systems_gated_by(graph, args),
+        "set_members" => ecs::handle_set_members(graph, args),
+        "conditions_in_schedule" => ecs::handle_conditions_in_schedule(graph, args),
+        "schedule_summary" => ecs::handle_schedule_summary(graph, args),
         _ => handlers::tool_result_error(&format!("Unknown tool: {tool_name}")),
     };
 
     jsonrpc_response(id, result)
+}
+
+/// Graph, search index and provenance, kept together so `refresh_graph` can
+/// swap all three under one borrow.
+pub(crate) struct GraphSession {
+    graph: KnowledgeGraph,
+    index: SearchIndex,
+    source: GraphSource,
+}
+
+impl GraphSession {
+    fn new(graph: KnowledgeGraph, index: SearchIndex, source: GraphSource) -> Self {
+        Self {
+            graph,
+            index,
+            source,
+        }
+    }
+}
+
+/// Same dispatch, plus the two things that need a mutable session: the rebuild
+/// itself, and the freshness block riding on every answer.
+fn dispatch_session(session: &mut GraphSession, request: &Value) -> Option<Value> {
+    let method = request["method"].as_str().unwrap_or("");
+    let is_tool_call = method == "tools/call";
+
+    if is_tool_call && request["params"]["name"] == "refresh_graph" {
+        let result = rebuild::handle_refresh_graph(session, &request["params"]["arguments"]);
+        return Some(attach_freshness(
+            jsonrpc_response(&request["id"], result),
+            &session.source,
+            true,
+        ));
+    }
+
+    let response = dispatch(
+        &session.graph,
+        &session.index,
+        &session.source,
+        request,
+    )?;
+    Some(attach_freshness(response, &session.source, is_tool_call))
+}
+
+/// Add `graph` to the response and, when the graph is behind its sources, put
+/// the warning first in the tool answer.
+///
+/// The warning is a separate content block so JSON answers stay parseable.
+fn attach_freshness(mut response: Value, source: &GraphSource, is_tool_call: bool) -> Value {
+    let freshness = freshness::Freshness::compute(source);
+    let Some(result) = response.get_mut("result") else {
+        return response;
+    };
+    if !result.is_object() {
+        return response;
+    }
+    result["graph"] = freshness.to_json();
+    if freshness.stale
+        && is_tool_call
+        && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
+    {
+        content.insert(0, json!({"type": "text", "text": freshness.stale_hint}));
+    }
+    response
 }
 
 fn dispatch(
@@ -181,6 +253,14 @@ impl GraphSource {
         self.observed_mtime
     }
 
+    /// When the served graph was written: the file's mtime, or the load time
+    /// for a graph with no file behind it.
+    fn built_at(&self) -> SystemTime {
+        self.current_mtime()
+            .or(self.observed_mtime)
+            .unwrap_or(self.loaded_at)
+    }
+
     /// Stamp of the graph file as it is on disk right now.
     fn current_mtime(&self) -> Option<SystemTime> {
         self.path.as_deref().and_then(file_mtime)
@@ -197,14 +277,9 @@ impl GraphSource {
 /// On failure (e.g. the file is mid-write from a concurrent `graphify build`),
 /// logs the error and keeps serving the previously loaded graph; the reload is
 /// retried on the next request since `source` is left unchanged.
-fn reload_if_changed(
-    path: &Path,
-    graph: &mut KnowledgeGraph,
-    index: &mut SearchIndex,
-    source: &mut GraphSource,
-) {
+fn reload_if_changed(path: &Path, session: &mut GraphSession) {
     let current = file_mtime(path);
-    if current.is_none() || current == source.observed_mtime() {
+    if current.is_none() || current == session.source.observed_mtime() {
         return;
     }
 
@@ -219,9 +294,9 @@ fn reload_if_changed(
                 stats.get("node_count").unwrap_or(&null),
                 stats.get("edge_count").unwrap_or(&null),
             );
-            *graph = new_graph;
-            *index = new_index;
-            *source = GraphSource::from_file(path, loaded_at, current);
+            session.graph = new_graph;
+            session.index = new_index;
+            session.source = GraphSource::from_file(path, loaded_at, current);
         }
         Err(e) => {
             error!("failed to reload graph {}: {e}", path.display());
@@ -235,10 +310,14 @@ fn reload_if_changed(
 pub fn run_mcp_server(graph_path: &Path) -> Result<(), ServeError> {
     let loaded_at = SystemTime::now();
     let observed_mtime = file_mtime(graph_path);
-    let mut graph = crate::load_graph(graph_path)?;
-    let mut search_index = SearchIndex::build(&graph);
-    let mut source = GraphSource::from_file(graph_path, loaded_at, observed_mtime);
-    let stats = crate::graph_stats(&graph);
+    let graph = crate::load_graph(graph_path)?;
+    let search_index = SearchIndex::build(&graph);
+    let mut session = GraphSession::new(
+        graph,
+        search_index,
+        GraphSource::from_file(graph_path, loaded_at, observed_mtime),
+    );
+    let stats = crate::graph_stats(&session.graph);
     let null = Value::Null;
     info!(
         "MCP server started: {} nodes, {} edges",
@@ -277,9 +356,9 @@ pub fn run_mcp_server(graph_path: &Path) -> Result<(), ServeError> {
             }
         };
 
-        reload_if_changed(graph_path, &mut graph, &mut search_index, &mut source);
+        reload_if_changed(graph_path, &mut session);
 
-        if let Some(response) = dispatch(&graph, &search_index, &source, &request) {
+        if let Some(response) = dispatch_session(&mut session, &request) {
             let out = match serde_json::to_string(&response) {
                 Ok(s) => s,
                 Err(e) => {
@@ -383,7 +462,7 @@ mod tests {
         let req = json!({"jsonrpc": "2.0", "method": "tools/list", "id": 2});
         let resp = dispatch(&g, &idx, &req).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 23);
 
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"query_graph"));
@@ -394,6 +473,12 @@ mod tests {
         assert!(names.contains(&"graph_stats"));
         assert!(names.contains(&"tree"));
         assert!(names.contains(&"shortest_path"));
+        assert!(names.contains(&"systems_in_schedule"));
+        assert!(names.contains(&"systems_gated_by"));
+        assert!(names.contains(&"set_members"));
+        assert!(names.contains(&"conditions_in_schedule"));
+        assert!(names.contains(&"schedule_summary"));
+        assert!(names.contains(&"refresh_graph"));
     }
 
     #[test]
@@ -1003,6 +1088,425 @@ mod tests {
         assert_eq!(
             handlers::format_utc(UNIX_EPOCH + Duration::from_secs(1_709_164_800)),
             "2024-02-29T00:00:00Z"
+        );
+    }
+
+    fn ecs_node(id: &str, label: &str, node_type: NodeType) -> GraphNode {
+        GraphNode {
+            id: id.into(),
+            label: label.into(),
+            source_file: "ecs.rs".into(),
+            source_location: None,
+            node_type,
+            community: None,
+            extra: HashMap::new(),
+        }
+    }
+
+    fn ecs_edge(source: &str, target: &str, relation: &str) -> GraphEdge {
+        GraphEdge {
+            source: source.into(),
+            target: target.into(),
+            relation: relation.into(),
+            confidence: Confidence::Extracted,
+            confidence_score: 1.0,
+            source_file: "ecs.rs".into(),
+            source_location: None,
+            weight: 1.0,
+            provenance: None,
+            extra: HashMap::new(),
+        }
+    }
+
+    const TERRAIN_CHUNKS: &str = "system:Terrain.rs:UpdateTerrainChunks";
+    const TERRAIN_LODS: &str = "system:Terrain.rs:UpdateTerrainLods";
+    const PLAYER_MOVE: &str = "system:Player.rs:UpdatePlayerMovement";
+    const CAMERA_FOLLOW: &str = "system:Player.rs:UpdateCameraFollow";
+    const NETWORK_TICK: &str = "system:Network.rs:UpdateNetworkTick";
+    const PARTY_SET: &str = "set:SystemesDePartie::SurLaPlanete";
+
+    fn ecs_graph() -> KnowledgeGraph {
+        let mut g = KnowledgeGraph::new();
+        for (id, label, node_type) in [
+            ("schedule:Update", "Update", NodeType::Module),
+            ("schedule:FixedUpdate", "FixedUpdate", NodeType::Module),
+            (PARTY_SET, "SystemesDePartie::SurLaPlanete", NodeType::Namespace),
+            ("set:Physics", "Physics", NodeType::Namespace),
+            ("condition:HasBatches", "HasBatches", NodeType::Concept),
+            ("condition:in_state(Playing)", "in_state(Playing)", NodeType::Concept),
+            (TERRAIN_CHUNKS, "UpdateTerrainChunks", NodeType::Function),
+            (TERRAIN_LODS, "UpdateTerrainLods", NodeType::Function),
+            (PLAYER_MOVE, "UpdatePlayerMovement", NodeType::Function),
+            (CAMERA_FOLLOW, "UpdateCameraFollow", NodeType::Function),
+            (NETWORK_TICK, "UpdateNetworkTick", NodeType::Function),
+        ] {
+            g.add_node(ecs_node(id, label, node_type)).unwrap();
+        }
+        for (source, target, relation) in [
+            (TERRAIN_CHUNKS, "schedule:Update", "registered_in"),
+            (TERRAIN_LODS, "schedule:Update", "registered_in"),
+            (PLAYER_MOVE, "schedule:Update", "registered_in"),
+            (CAMERA_FOLLOW, "schedule:Update", "registered_in"),
+            (NETWORK_TICK, "schedule:FixedUpdate", "registered_in"),
+            (TERRAIN_CHUNKS, PARTY_SET, "in_set"),
+            (TERRAIN_LODS, PARTY_SET, "in_set"),
+            (PLAYER_MOVE, "set:Physics", "in_set"),
+            (TERRAIN_CHUNKS, "condition:HasBatches", "gated_by"),
+            (TERRAIN_LODS, "condition:HasBatches", "gated_by"),
+            (PLAYER_MOVE, "condition:in_state(Playing)", "gated_by"),
+            (NETWORK_TICK, "condition:HasBatches", "gated_by"),
+            (PARTY_SET, "schedule:Update", "registered_in"),
+            ("set:Physics", "schedule:Update", "registered_in"),
+            (PARTY_SET, "condition:HasBatches", "set_gated_by"),
+        ] {
+            g.add_edge(ecs_edge(source, target, relation)).unwrap();
+        }
+        g
+    }
+
+    fn tool_result(g: &KnowledgeGraph, name: &str, arguments: Value) -> Value {
+        let idx = test_index(g);
+        let request = json!({
+            "jsonrpc": "2.0", "method": "tools/call", "id": 90,
+            "params": {"name": name, "arguments": arguments}
+        });
+        dispatch(g, &idx, &request).unwrap()["result"].clone()
+    }
+
+    fn tool_text(g: &KnowledgeGraph, name: &str, arguments: Value) -> String {
+        tool_result(g, name, arguments)["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn test_systems_in_schedule_lists_conditions_and_sets() {
+        let g = ecs_graph();
+        let text = tool_text(&g, "systems_in_schedule", json!({"schedule": "Update"}));
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+
+        assert_eq!(parsed["schedule"]["id"], "schedule:Update");
+        assert_eq!(parsed["total"], 4);
+        assert_eq!(parsed["truncated"], false);
+
+        let systems = parsed["systems"].as_array().unwrap();
+        let chunks = systems
+            .iter()
+            .find(|row| row["id"] == TERRAIN_CHUNKS)
+            .expect("UpdateTerrainChunks runs in Update");
+        assert_eq!(chunks["label"], "UpdateTerrainChunks");
+        assert_eq!(chunks["conditions"], json!(["HasBatches"]));
+        assert_eq!(
+            chunks["sets"],
+            json!(["SystemesDePartie::SurLaPlanete"])
+        );
+
+        let camera = systems
+            .iter()
+            .find(|row| row["id"] == CAMERA_FOLLOW)
+            .unwrap();
+        assert_eq!(camera["conditions"], json!([]));
+        assert_eq!(camera["sets"], json!([]));
+    }
+
+    #[test]
+    fn test_systems_in_schedule_reports_the_total_when_truncated() {
+        let g = ecs_graph();
+        let text = tool_text(
+            &g,
+            "systems_in_schedule",
+            json!({"schedule": "Update", "limit": 2}),
+        );
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["total"], 4);
+        assert_eq!(parsed["returned"], 2);
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["systems"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_systems_in_schedule_rejects_an_unknown_schedule() {
+        let g = ecs_graph();
+        let result = tool_result(&g, "systems_in_schedule", json!({"schedule": "Nope"}));
+        assert!(result["isError"].as_bool().unwrap_or(false));
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Schedule not found: Nope"), "{text}");
+        assert!(text.contains("known schedules: FixedUpdate, Update"), "{text}");
+    }
+
+    #[test]
+    fn test_systems_gated_by_matches_the_label_case_insensitively() {
+        let g = ecs_graph();
+        let text = tool_text(&g, "systems_gated_by", json!({"condition": "hasbatches"}));
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+
+        assert_eq!(parsed["total"], 4);
+        assert_eq!(parsed["conditions_matched"], 1);
+        assert_eq!(parsed["conditions"][0]["label"], "HasBatches");
+        assert_eq!(parsed["conditions"][0]["targets"], 4);
+
+        let gated = parsed["gated"].as_array().unwrap();
+        let kinds: Vec<&str> = gated.iter().map(|row| row["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds.iter().filter(|kind| **kind == "system").count(), 3);
+        assert_eq!(kinds.iter().filter(|kind| **kind == "set").count(), 1);
+        assert!(gated.iter().any(|row| row["id"] == PARTY_SET));
+    }
+
+    #[test]
+    fn test_systems_gated_by_names_the_known_conditions_on_a_miss() {
+        let g = ecs_graph();
+        let text = tool_text(&g, "systems_gated_by", json!({"condition": "HasBatch"}));
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["total"], 4, "substring match keeps the partial name");
+
+        let miss = tool_text(&g, "systems_gated_by", json!({"condition": "Nope"}));
+        let parsed: Value = serde_json::from_str(&miss).unwrap();
+        assert_eq!(parsed["total"], 0);
+        assert!(
+            parsed["note"]
+                .as_str()
+                .unwrap()
+                .contains("HasBatches, in_state(Playing)"),
+            "{miss}"
+        );
+    }
+
+    #[test]
+    fn test_set_members_matches_a_suffix_of_the_set() {
+        let g = ecs_graph();
+        let text = tool_text(&g, "set_members", json!({"set": "SurLaPlanete"}));
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+
+        assert_eq!(parsed["set"]["id"], PARTY_SET);
+        assert_eq!(parsed["set"]["label"], "SystemesDePartie::SurLaPlanete");
+        assert_eq!(parsed["total"], 2);
+        assert_eq!(parsed["condition"]["label"], "HasBatches");
+        assert_eq!(parsed["schedules"][0]["label"], "Update");
+        assert_eq!(parsed["schedule_source"], "set");
+
+        let members: Vec<&str> = parsed["systems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert!(members.contains(&TERRAIN_CHUNKS));
+        assert!(members.contains(&TERRAIN_LODS));
+        assert!(!members.contains(&PLAYER_MOVE));
+    }
+
+    #[test]
+    fn test_set_members_rejects_an_unknown_set() {
+        let g = ecs_graph();
+        let result = tool_result(&g, "set_members", json!({"set": "Ghost"}));
+        assert!(result["isError"].as_bool().unwrap_or(false));
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Set not found: Ghost"), "{text}");
+    }
+
+    #[test]
+    fn test_conditions_in_schedule_ranks_by_gated_systems() {
+        let g = ecs_graph();
+        let text = tool_text(&g, "conditions_in_schedule", json!({"schedule": "Update"}));
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+
+        assert_eq!(parsed["total_conditions"], 2);
+        let conditions = parsed["conditions"].as_array().unwrap();
+        assert_eq!(conditions[0]["label"], "HasBatches");
+        assert_eq!(conditions[0]["gated_systems"], 2);
+        assert_eq!(conditions[0]["gated_sets"], 1);
+        assert_eq!(conditions[1]["label"], "in_state(Playing)");
+        assert_eq!(conditions[1]["gated_systems"], 1);
+    }
+
+    #[test]
+    fn test_conditions_in_schedule_ignores_other_schedules() {
+        let g = ecs_graph();
+        let text = tool_text(
+            &g,
+            "conditions_in_schedule",
+            json!({"schedule": "FixedUpdate"}),
+        );
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["total_conditions"], 1);
+        assert_eq!(parsed["conditions"][0]["label"], "HasBatches");
+        assert_eq!(parsed["conditions"][0]["gated_systems"], 1);
+    }
+
+    #[test]
+    fn test_schedule_summary_stays_compact() {
+        let g = ecs_graph();
+        let text = tool_text(&g, "schedule_summary", json!({"schedule": "Update"}));
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+
+        assert_eq!(parsed["schedule"]["label"], "Update");
+        assert_eq!(parsed["systems"], 4);
+        assert_eq!(parsed["sets"], 2);
+        assert_eq!(parsed["conditions"], 2);
+        assert_eq!(parsed["top_conditions"][0]["condition"], "HasBatches");
+        assert_eq!(parsed["top_sets"][0]["set"], "SystemesDePartie::SurLaPlanete");
+        assert_eq!(parsed["top_sets"][0]["systems"], 2);
+        assert!(text.len() < 1_500, "summary is {} chars: {text}", text.len());
+    }
+
+    #[test]
+    fn test_ecs_tools_refuse_a_graph_without_ecs_edges() {
+        let g = test_graph();
+        for (tool, arguments) in [
+            ("systems_in_schedule", json!({"schedule": "Update"})),
+            ("systems_gated_by", json!({"condition": "HasBatches"})),
+            ("set_members", json!({"set": "Physics"})),
+            ("conditions_in_schedule", json!({"schedule": "Update"})),
+            ("schedule_summary", json!({"schedule": "Update"})),
+        ] {
+            let result = tool_result(&g, tool, arguments);
+            assert!(
+                result["isError"].as_bool().unwrap_or(false),
+                "{tool} must refuse a graph without ECS edges"
+            );
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert_eq!(text, ecs::NO_ECS_EDGES, "{tool}");
+            assert_eq!(text, "graph has no ECS edges: rebuild with tools/graphe/rafraichir.sh");
+        }
+    }
+
+    struct TempRepo {
+        root: PathBuf,
+    }
+
+    impl TempRepo {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "graphify_ecs_{name}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("crates")).unwrap();
+            std::fs::create_dir_all(root.join("graphify-out/rs")).unwrap();
+            Self { root }
+        }
+
+        fn graph_path(&self) -> PathBuf {
+            self.root.join("graphify-out/rs/graph.json")
+        }
+
+        fn write_graph(&self, g: &KnowledgeGraph) {
+            std::fs::write(self.graph_path(), g.to_node_link_json().to_string()).unwrap();
+        }
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn set_mtime(path: &Path, time: SystemTime) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    fn session_for(graph: KnowledgeGraph, path: &Path) -> GraphSession {
+        let index = SearchIndex::build(&graph);
+        let mtime = std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        GraphSession::new(graph, index, GraphSource::from_file(path, SystemTime::now(), mtime))
+    }
+
+    fn call_tool(session: &mut GraphSession, name: &str, arguments: Value) -> Value {
+        let request = json!({
+            "jsonrpc": "2.0", "method": "tools/call", "id": 91,
+            "params": {"name": name, "arguments": arguments}
+        });
+        dispatch_session(session, &request).unwrap()["result"].clone()
+    }
+
+    #[test]
+    fn test_every_answer_carries_the_graph_freshness() {
+        let repo = TempRepo::new("fresh");
+        let source = repo.root.join("crates/Game.rs");
+        std::fs::write(&source, "fn a() {}").unwrap();
+        set_mtime(&source, SystemTime::now() - Duration::from_secs(600));
+        repo.write_graph(&test_graph());
+        super::freshness::invalidate();
+
+        let mut session = session_for(test_graph(), &repo.graph_path());
+        let result = call_tool(&mut session, "graph_stats", json!({}));
+
+        let graph = &result["graph"];
+        assert_eq!(graph["stale"], false);
+        assert!(graph["age_seconds"].as_u64().unwrap() < 60);
+        assert!(graph["built_at"].as_str().unwrap().ends_with('Z'));
+        assert!(
+            graph["stale_hint"].as_str().unwrap().contains("graph fresh"),
+            "{graph}"
+        );
+        assert_eq!(
+            result["content"].as_array().unwrap().len(),
+            1,
+            "a fresh graph adds no warning block"
+        );
+    }
+
+    #[test]
+    fn test_a_stale_graph_warns_before_the_answer() {
+        let repo = TempRepo::new("stale");
+        repo.write_graph(&test_graph());
+        let graph_path = repo.graph_path();
+        set_mtime(&graph_path, SystemTime::now() - Duration::from_secs(2_520));
+        let source = repo.root.join("crates/Game.rs");
+        std::fs::write(&source, "fn a() {}").unwrap();
+        super::freshness::invalidate();
+
+        let mut session = session_for(test_graph(), &graph_path);
+        let result = call_tool(&mut session, "graph_stats", json!({}));
+
+        assert_eq!(result["graph"]["stale"], true);
+        assert!(result["graph"]["age_seconds"].as_u64().unwrap() >= 2_500);
+        let blocks = result["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2, "the warning is its own content block");
+        let warning = blocks[0]["text"].as_str().unwrap();
+        assert!(
+            warning.starts_with("graph stale: rebuilt 42 min ago, sources changed since"),
+            "{warning}"
+        );
+        assert!(warning.contains("tools/graphe/rafraichir.sh"), "{warning}");
+        let answer: Value = serde_json::from_str(blocks[1]["text"].as_str().unwrap()).unwrap();
+        assert!(answer["node_count"].is_number(), "the answer stays valid JSON");
+    }
+
+    #[test]
+    fn test_refresh_graph_refuses_while_a_lock_exists() {
+        let repo = TempRepo::new("lock");
+        repo.write_graph(&test_graph());
+        let lock = repo.root.join("graphify-out/.rebuild.lock");
+        std::fs::write(&lock, b"other").unwrap();
+
+        let mut session = session_for(test_graph(), &repo.graph_path());
+        let result = call_tool(&mut session, "refresh_graph", json!({"full": true}));
+
+        assert!(result["isError"].as_bool().unwrap_or(false));
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("rebuild already running"), "{text}");
+        assert!(lock.exists(), "a foreign lock is never removed");
+    }
+
+    #[test]
+    fn test_refresh_graph_needs_a_graph_on_disk() {
+        let mut session = GraphSession::new(
+            test_graph(),
+            SearchIndex::build(&test_graph()),
+            GraphSource::in_memory(SystemTime::now(), None),
+        );
+        let result = call_tool(&mut session, "refresh_graph", json!({}));
+        assert!(result["isError"].as_bool().unwrap_or(false));
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("needs a graph loaded from disk")
         );
     }
 }
