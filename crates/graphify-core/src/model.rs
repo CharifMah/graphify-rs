@@ -26,6 +26,15 @@ pub enum NodeType {
     Variable,
     Package,
     Namespace,
+    /// Bevy system registered by `add_systems` (label: last path segment).
+    System,
+    /// Bevy schedule label (`Update`, `PostUpdate`, `Render`, ...).
+    Schedule,
+    /// Bevy `SystemSet` path (`MonSet`, `SystemesDePartie::Actifs`).
+    #[serde(rename = "system_set")]
+    SystemSet,
+    /// Bevy run condition expression passed to `run_if`.
+    Condition,
 }
 
 impl std::fmt::Display for NodeType {
@@ -47,6 +56,10 @@ impl std::fmt::Display for NodeType {
             NodeType::Variable => write!(f, "Variable"),
             NodeType::Package => write!(f, "Package"),
             NodeType::Namespace => write!(f, "Namespace"),
+            NodeType::System => write!(f, "System"),
+            NodeType::Schedule => write!(f, "Schedule"),
+            NodeType::SystemSet => write!(f, "SystemSet"),
+            NodeType::Condition => write!(f, "Condition"),
         }
     }
 }

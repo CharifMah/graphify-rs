@@ -8,6 +8,7 @@
 //!   from documents, papers, and images.
 
 pub mod ast_extract;
+pub mod bevy_ecs;
 pub mod dedup;
 pub mod lang_config;
 pub mod parser;
@@ -156,6 +157,14 @@ pub fn extract(paths: &[PathBuf]) -> ExtractionResult {
                 ast_extract::extract_file(path, source_str.as_ref(), lang)
             };
             dedup::dedup_file(&mut result);
+
+            // Bevy wiring lives in call arguments, so tree-sitter sees none of
+            // it: a second pass adds schedules, sets and run conditions.
+            if lang == "rust" {
+                let wiring = bevy_ecs::extract_bevy_ecs(path, &source);
+                result.nodes.extend(wiring.nodes);
+                result.edges.extend(wiring.edges);
+            }
 
             Some(result)
         })
