@@ -300,6 +300,7 @@ mod tests {
             node_type: NodeType::Class,
             community: Some(0),
             extra: HashMap::new(),
+            test_only: false,
         })
         .unwrap();
         kg.add_node(GraphNode {
@@ -310,6 +311,7 @@ mod tests {
             node_type: NodeType::Function,
             community: Some(0),
             extra: HashMap::new(),
+            test_only: false,
         })
         .unwrap();
         kg.add_edge(GraphEdge {
@@ -323,6 +325,7 @@ mod tests {
             weight: 1.0,
             provenance: None,
             extra: HashMap::new(),
+            test_only: false,
         })
         .unwrap();
         kg

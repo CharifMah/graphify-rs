@@ -348,13 +348,18 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "systems_in_schedule",
-            "description": "List the systems registered in one Bevy schedule (Update, FixedUpdate, ...). Each entry carries the system id and label plus its run conditions (gated_by) and its sets (in_set), one line per system. The total is always reported, limit only truncates the answer.",
+            "description": "List the systems registered in one Bevy schedule (Update, FixedUpdate, ...). Each entry carries the system id and label plus its run conditions (gated_by) and its sets (in_set), one line per system. Wiring written in test code (`#[cfg(test)]`, `tests/`) is excluded unless inclure_tests is true. The total is always reported, limit only truncates the answer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "schedule": {
                         "type": "string",
                         "description": "Schedule label or id (e.g. 'Update' or 'schedule:Update')"
+                    },
+                    "inclure_tests": {
+                        "type": "boolean",
+                        "description": "Count registrations made inside test modules too (default: false)",
+                        "default": false
                     },
                     "limit": {
                         "type": "integer",
@@ -375,6 +380,11 @@ pub(crate) fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Substring of the condition label (e.g. 'HasBatches')"
                     },
+                    "inclure_tests": {
+                        "type": "boolean",
+                        "description": "Count registrations made inside test modules too (default: false)",
+                        "default": false
+                    },
                     "limit": {
                         "type": "integer",
                         "description": "Maximum systems and sets returned (default: 200); the total is always reported",
@@ -394,6 +404,11 @@ pub(crate) fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Suffix of the set id or label (e.g. 'SystemesDePartie::SurLaPlanete')"
                     },
+                    "inclure_tests": {
+                        "type": "boolean",
+                        "description": "Count registrations made inside test modules too (default: false)",
+                        "default": false
+                    },
                     "limit": {
                         "type": "integer",
                         "description": "Maximum member systems returned (default: 200); the total is always reported",
@@ -405,13 +420,18 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "conditions_in_schedule",
-            "description": "Rank the run conditions present in one schedule by how many of its systems they gate, highest first, with the set count each one also gates. This is the list of conditions paid inside the schedule.",
+            "description": "Rank the run conditions present in one schedule by how many of its systems they gate, highest first, with the set count each one also gates. This is the list of conditions paid inside the schedule. Test-only wiring is excluded unless inclure_tests is true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "schedule": {
                         "type": "string",
                         "description": "Schedule label or id (e.g. 'Update' or 'schedule:Update')"
+                    },
+                    "inclure_tests": {
+                        "type": "boolean",
+                        "description": "Count registrations made inside test modules too (default: false)",
+                        "default": false
                     },
                     "limit": {
                         "type": "integer",
@@ -424,13 +444,18 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "schedule_summary",
-            "description": "Compact summary of one schedule: system count, set count, distinct condition count, the 10 most shared conditions and the 10 most populated sets. Fits in one screen.",
+            "description": "Compact summary of one schedule: system count, set count, distinct condition count, the 10 most shared conditions and the 10 most populated sets. Test-only wiring is excluded unless inclure_tests is true. Fits in one screen.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "schedule": {
                         "type": "string",
                         "description": "Schedule label or id (e.g. 'Update' or 'schedule:Update')"
+                    },
+                    "inclure_tests": {
+                        "type": "boolean",
+                        "description": "Count registrations made inside test modules too (default: false)",
+                        "default": false
                     }
                 },
                 "required": ["schedule"]

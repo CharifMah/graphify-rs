@@ -29,6 +29,7 @@ fn make_node(id: &str, label: &str, source_file: &str) -> GraphNode {
         node_type: NodeType::Class,
         community: None,
         extra: StdHashMap::new(),
+        test_only: false,
     }
 }
 
@@ -44,6 +45,7 @@ fn make_edge(src: &str, tgt: &str, relation: &str, confidence: Confidence) -> Gr
         weight: 1.0,
         provenance: None,
         extra: StdHashMap::new(),
+        test_only: false,
     }
 }
 

@@ -88,6 +88,7 @@ fn make_test_node(id: &str, label: &str, source_file: &str, node_type: NodeType)
         node_type,
         community: None,
         extra: Default::default(),
+        test_only: false,
     }
 }
 
@@ -103,6 +104,7 @@ fn make_test_edge(source: &str, target: &str, relation: &str, source_file: &str)
         weight: 1.0,
         extra: Default::default(),
         provenance: None,
+        test_only: false,
     }
 }
 
@@ -1135,6 +1137,7 @@ fn cross_file_calls_no_duplicate_with_existing() {
                 weight: 1.0,
                 extra: HashMap::new(),
                 provenance: None,
+                test_only: false,
             },
             make_test_edge("run", "init", "uses", "src/main.rs"),
         ],

@@ -55,8 +55,17 @@
 //!   `add_systems(pPlanning, ..)`) is not resolved: the graph is built per file
 //!   and the label lives at the call sites. Systems registered that way keep
 //!   their `in_set` / `gated_by` edges but have no `registered_in` parent.
+//!
+//! # Test-only wiring
+//!
+//! A `mod` gated by `#[cfg(test)]`, a `#[test]` function, a file under a
+//! `tests/` (or `benches/`, `examples/`) directory or a `tests.rs` module file
+//! is test code. Nodes and edges produced there carry `test_only`, so a system
+//! registered both for real and in a test keeps one production edge, and the
+//! `Update` registration a test helper adds is not counted as production.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::path::Component;
 use std::path::Path;
 
 use graphify_core::confidence::Confidence;
@@ -71,8 +80,22 @@ pub fn extract_bevy_ecs(path: &Path, source: &[u8]) -> ExtractionResult {
         return ExtractionResult::default();
     };
     let mut sink = Sink::new(path);
-    visit(tree.root_node(), source, &mut sink);
+    visit(tree.root_node(), source, &mut sink, is_test_file(path));
     sink.finish()
+}
+
+/// `tests/`, `benches/`, `examples/` directories and `tests.rs` module files
+/// hold test code even when nothing inside them says so.
+fn is_test_file(path: &Path) -> bool {
+    let in_test_directory = path.components().any(|component| {
+        matches!(
+            component,
+            Component::Normal(name)
+                if matches!(name.to_str(), Some("tests" | "benches" | "examples"))
+        )
+    });
+    let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("");
+    in_test_directory || stem.eq_ignore_ascii_case("tests")
 }
 
 fn parse(source: &[u8]) -> Option<Tree> {
@@ -92,12 +115,13 @@ struct Leaf {
 }
 
 /// Collects nodes and edges, deduplicating both by id / (source, relation, target).
+/// A production site always clears a `test_only` flag set by an earlier test site.
 struct Sink {
     file: String,
     nodes: Vec<GraphNode>,
     edges: Vec<GraphEdge>,
-    seen_nodes: HashSet<String>,
-    seen_edges: HashSet<(String, String, String)>,
+    node_index: HashMap<String, usize>,
+    edge_index: HashMap<(String, String, String), usize>,
 }
 
 impl Sink {
@@ -106,31 +130,48 @@ impl Sink {
             file: path.to_string_lossy().into_owned(),
             nodes: Vec::new(),
             edges: Vec::new(),
-            seen_nodes: HashSet::new(),
-            seen_edges: HashSet::new(),
+            node_index: HashMap::new(),
+            edge_index: HashMap::new(),
         }
     }
 
-    fn node(&mut self, id: String, label: &str, node_type: NodeType, line: usize) -> String {
-        if self.seen_nodes.insert(id.clone()) {
-            self.nodes.push(GraphNode {
-                id: id.clone(),
-                label: label.to_string(),
-                source_file: self.file.clone(),
-                source_location: Some(format!("L{line}")),
-                node_type,
-                community: None,
-                extra: HashMap::new(),
-            });
+    fn node(
+        &mut self,
+        id: String,
+        label: &str,
+        node_type: NodeType,
+        line: usize,
+        test_only: bool,
+    ) -> String {
+        if let Some(&index) = self.node_index.get(&id) {
+            if !test_only {
+                self.nodes[index].test_only = false;
+            }
+            return id;
         }
+        self.node_index.insert(id.clone(), self.nodes.len());
+        self.nodes.push(GraphNode {
+            id: id.clone(),
+            label: label.to_string(),
+            source_file: self.file.clone(),
+            source_location: Some(format!("L{line}")),
+            node_type,
+            community: None,
+            test_only,
+            extra: HashMap::new(),
+        });
         id
     }
 
-    fn edge(&mut self, source: &str, relation: &str, target: &str, line: usize) {
+    fn edge(&mut self, source: &str, relation: &str, target: &str, line: usize, test_only: bool) {
         let key = (source.to_string(), relation.to_string(), target.to_string());
-        if !self.seen_edges.insert(key) {
+        if let Some(&index) = self.edge_index.get(&key) {
+            if !test_only {
+                self.edges[index].test_only = false;
+            }
             return;
         }
+        self.edge_index.insert(key, self.edges.len());
         self.edges.push(GraphEdge {
             source: source.to_string(),
             target: target.to_string(),
@@ -141,22 +182,30 @@ impl Sink {
             source_location: Some(format!("L{line}")),
             weight: 1.0,
             provenance: Some("bevy:ecs-wiring".to_string()),
+            test_only,
             extra: HashMap::new(),
         });
     }
 
-    fn system(&mut self, path: &str, line: usize) -> String {
+    fn system(&mut self, path: &str, line: usize, test_only: bool) -> String {
         let label = path.rsplit("::").next().unwrap_or(path);
         self.node(
             format!("system:{}:{}", self.file, path),
             label,
             NodeType::System,
             line,
+            test_only,
         )
     }
 
     fn schedule(&mut self, label: &str, line: usize) -> String {
-        self.node(format!("schedule:{label}"), label, NodeType::Schedule, line)
+        self.node(
+            format!("schedule:{label}"),
+            label,
+            NodeType::Schedule,
+            line,
+            false,
+        )
     }
 
     fn condition(&mut self, expression: &str, line: usize) -> String {
@@ -165,11 +214,12 @@ impl Sink {
             expression,
             NodeType::Condition,
             line,
+            false,
         )
     }
 
-    fn system_set(&mut self, path: &str, line: usize) -> String {
-        self.node(format!("set:{path}"), path, NodeType::SystemSet, line)
+    fn system_set(&mut self, path: &str, line: usize, test_only: bool) -> String {
+        self.node(format!("set:{path}"), path, NodeType::SystemSet, line, test_only)
     }
 
     fn finish(self) -> ExtractionResult {
@@ -181,23 +231,97 @@ impl Sink {
     }
 }
 
-fn visit(node: Node<'_>, source: &[u8], sink: &mut Sink) {
+fn visit(node: Node<'_>, source: &[u8], sink: &mut Sink, in_test: bool) {
+    let test_only = in_test || carries_test_gate(node, source) || has_inner_test_gate(node, source);
     if node.kind() == "call_expression" {
         if let Some(name) = callee_name(node, source) {
             match name {
-                "add_systems" => handle_add_systems(node, source, sink),
-                "configure_sets" => handle_configure_sets(node, source, sink),
+                "add_systems" => handle_add_systems(node, source, sink, test_only),
+                "configure_sets" => handle_configure_sets(node, source, sink, test_only),
                 _ => {}
             }
         }
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        visit(child, source, sink);
+        visit(child, source, sink, test_only);
     }
 }
 
-fn handle_add_systems(call: Node<'_>, source: &[u8], sink: &mut Sink) {
+/// `#[cfg(test)] mod tests`, `#[test] fn`, or any `#[cfg(..test..)]` item.
+fn carries_test_gate(node: Node<'_>, source: &[u8]) -> bool {
+    let mut previous = node.prev_sibling();
+    while let Some(sibling) = previous {
+        match sibling.kind() {
+            "attribute_item" => {
+                if attribute_gates_tests(&text(sibling, source)) {
+                    return true;
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        previous = sibling.prev_sibling();
+    }
+    false
+}
+
+/// `#![cfg(test)]` at the top of a file or of a `mod` body.
+fn has_inner_test_gate(node: Node<'_>, source: &[u8]) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .take_while(|child| {
+            matches!(
+                child.kind(),
+                "inner_attribute_item" | "line_comment" | "block_comment"
+            )
+        })
+        .any(|child| {
+            child.kind() == "inner_attribute_item"
+                && attribute_gates_tests(&text(child, source))
+        })
+}
+
+/// `#[cfg(test)]`, `#[cfg(any(test, ..))]`, `#[cfg(not(test))]` excluded,
+/// `#[test]`, `#[tokio::test]`.
+fn attribute_gates_tests(attribute: &str) -> bool {
+    let Some(open) = attribute.find('[') else {
+        return false;
+    };
+    let body = attribute[open + 1..].trim_end_matches(']');
+    let (name, arguments) = match body.split_once('(') {
+        Some((name, arguments)) => (name.trim(), arguments),
+        None => (body.trim(), ""),
+    };
+    let name = name.trim_end_matches('!').trim();
+    match name {
+        "cfg" => {
+            let inside_not = arguments.split("not").count() > 1;
+            has_test_word(arguments) && !inside_not
+        }
+        "cfg_attr" => false,
+        _ => name.rsplit("::").next() == Some("test"),
+    }
+}
+
+/// Test predicate of a `cfg`: string literals are dropped first so that
+/// `feature = "test-utils"` is not mistaken for the `test` predicate.
+fn has_test_word(text: &str) -> bool {
+    let mut outside_strings = String::with_capacity(text.len());
+    let mut inside = false;
+    for c in text.chars() {
+        match c {
+            '"' => inside = !inside,
+            _ if !inside => outside_strings.push(c),
+            _ => {}
+        }
+    }
+    outside_strings
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|token| token == "test")
+}
+
+fn handle_add_systems(call: Node<'_>, source: &[u8], sink: &mut Sink, test_only: bool) {
     let Some(arguments) = call.child_by_field_name("arguments") else {
         return;
     };
@@ -217,23 +341,23 @@ fn handle_add_systems(call: Node<'_>, source: &[u8], sink: &mut Sink) {
         if schedules.is_empty() && leaf.sets.is_empty() && leaf.conditions.is_empty() {
             continue;
         }
-        let system_id = sink.system(&leaf.path, leaf.line);
+        let system_id = sink.system(&leaf.path, leaf.line, test_only);
         for schedule in &schedules {
             let schedule_id = sink.schedule(schedule, leaf.line);
-            sink.edge(&system_id, "registered_in", &schedule_id, leaf.line);
+            sink.edge(&system_id, "registered_in", &schedule_id, leaf.line, test_only);
         }
         for set in &leaf.sets {
-            let set_id = sink.system_set(set, leaf.line);
-            sink.edge(&system_id, "in_set", &set_id, leaf.line);
+            let set_id = sink.system_set(set, leaf.line, test_only);
+            sink.edge(&system_id, "in_set", &set_id, leaf.line, test_only);
         }
         for condition in &leaf.conditions {
             let condition_id = sink.condition(condition, leaf.line);
-            sink.edge(&system_id, "gated_by", &condition_id, leaf.line);
+            sink.edge(&system_id, "gated_by", &condition_id, leaf.line, test_only);
         }
     }
 }
 
-fn handle_configure_sets(call: Node<'_>, source: &[u8], sink: &mut Sink) {
+fn handle_configure_sets(call: Node<'_>, source: &[u8], sink: &mut Sink, test_only: bool) {
     let Some(arguments) = call.child_by_field_name("arguments") else {
         return;
     };
@@ -248,14 +372,14 @@ fn handle_configure_sets(call: Node<'_>, source: &[u8], sink: &mut Sink) {
     }
 
     for set in sets {
-        let set_id = sink.system_set(&set.path, set.line);
+        let set_id = sink.system_set(&set.path, set.line, test_only);
         for schedule in &schedules {
             let schedule_id = sink.schedule(schedule, set.line);
-            sink.edge(&set_id, "registered_in", &schedule_id, set.line);
+            sink.edge(&set_id, "registered_in", &schedule_id, set.line, test_only);
         }
         for condition in &set.conditions {
             let condition_id = sink.condition(condition, set.line);
-            sink.edge(&set_id, "set_gated_by", &condition_id, set.line);
+            sink.edge(&set_id, "set_gated_by", &condition_id, set.line, test_only);
         }
     }
 }
@@ -617,6 +741,30 @@ fn helper(app: &mut App, pPlanning: impl ScheduleLabel) {
         edges
     }
 
+    fn extract_in(path: &str, source: &str) -> ExtractionResult {
+        extract_bevy_ecs(Path::new(path), source.as_bytes())
+    }
+
+    fn edge_flag(result: &ExtractionResult, source: &str, schedule: &str) -> Option<bool> {
+        result
+            .edges
+            .iter()
+            .find(|e| {
+                e.relation == "registered_in"
+                    && e.source.ends_with(&format!(":{source}"))
+                    && e.target == format!("schedule:{schedule}")
+            })
+            .map(|e| e.test_only)
+    }
+
+    fn node_flag(result: &ExtractionResult, label: &str) -> Option<bool> {
+        result
+            .nodes
+            .iter()
+            .find(|n| n.label == label)
+            .map(|n| n.test_only)
+    }
+
     #[test]
     fn systems_are_the_leaves_of_the_call_tuple() {
         let result = extract(SAMPLE);
@@ -815,5 +963,146 @@ fn build(app: &mut App) {
             edges(&result, "registered_in"),
             vec![("Foo".to_string(), "Update".to_string())]
         );
+    }
+
+    const TEST_MODULE_SAMPLE: &str = r#"
+use bevy::prelude::*;
+
+fn build(app: &mut App) {
+    app.add_systems(FixedUpdate, FixedUpdateAnimateBattants);
+}
+
+#[cfg(test)]
+mod tests {
+    fn helper(app: &mut App) {
+        app.add_systems(
+            Update,
+            (FixedUpdateAnimateBattants, Count).in_set(ProbeSet),
+        );
+    }
+
+    #[test]
+    fn a_case() {
+        let mut app = App::new();
+        app.add_systems(Update, LateProbe);
+    }
+}
+"#;
+
+    #[test]
+    fn cfg_test_module_registration_is_test_only() {
+        let result = extract(TEST_MODULE_SAMPLE);
+        assert_eq!(edge_flag(&result, "Count", "Update"), Some(true));
+        assert_eq!(node_flag(&result, "Count"), Some(true));
+        assert_eq!(node_flag(&result, "LateProbe"), Some(true));
+        // an `in_set` edge born in the test module is test-only too
+        let in_set = result
+            .edges
+            .iter()
+            .find(|e| e.relation == "in_set" && e.source.ends_with(":Count"))
+            .expect("Count carries the inherited set");
+        assert!(in_set.test_only);
+        let set = result
+            .nodes
+            .iter()
+            .find(|n| n.id == "set:ProbeSet")
+            .expect("ProbeSet node");
+        assert!(set.test_only);
+    }
+
+    #[test]
+    fn production_site_wins_over_a_test_site_for_the_same_system() {
+        let result = extract(TEST_MODULE_SAMPLE);
+        let nodes: Vec<&graphify_core::model::GraphNode> = result
+            .nodes
+            .iter()
+            .filter(|n| n.label == "FixedUpdateAnimateBattants")
+            .collect();
+        assert_eq!(nodes.len(), 1, "one node for both registrations");
+        assert!(!nodes[0].test_only, "the production site keeps it real");
+        assert_eq!(
+            edge_flag(&result, "FixedUpdateAnimateBattants", "FixedUpdate"),
+            Some(false)
+        );
+        assert_eq!(
+            edge_flag(&result, "FixedUpdateAnimateBattants", "Update"),
+            Some(true),
+            "the test-only second registration stays flagged"
+        );
+    }
+
+    #[test]
+    fn single_line_cfg_test_mod_is_detected() {
+        let source = r#"
+fn build(app: &mut App) {
+    app.add_systems(Update, Production);
+}
+
+#[cfg(test)] mod probe {
+    fn helper(app: &mut App) {
+        app.add_systems(Update, ProbeOnly);
+    }
+}
+"#;
+        let result = extract(source);
+        assert_eq!(edge_flag(&result, "ProbeOnly", "Update"), Some(true));
+        assert_eq!(edge_flag(&result, "Production", "Update"), Some(false));
+    }
+
+    #[test]
+    fn cfg_test_function_is_detected() {
+        let source = r#"
+fn build(app: &mut App) {
+    app.add_systems(Update, Production);
+}
+
+#[cfg(test)]
+fn harness(app: &mut App) {
+    app.add_systems(Update, ProbeOnly);
+}
+"#;
+        let result = extract(source);
+        assert_eq!(edge_flag(&result, "ProbeOnly", "Update"), Some(true));
+        assert_eq!(edge_flag(&result, "Production", "Update"), Some(false));
+    }
+
+    #[test]
+    fn cfg_not_test_stays_production() {
+        let source = r#"
+#[cfg(not(test))]
+fn build(app: &mut App) {
+    app.add_systems(Update, Production);
+}
+"#;
+        let result = extract(source);
+        assert_eq!(edge_flag(&result, "Production", "Update"), Some(false));
+    }
+
+    #[test]
+    fn file_level_cfg_test_attribute_makes_everything_test_only() {
+        let source = r#"
+#![cfg(test)]
+
+fn build(app: &mut App) {
+    app.add_systems(Update, ProbeOnly);
+}
+"#;
+        let result = extract(source);
+        assert_eq!(edge_flag(&result, "ProbeOnly", "Update"), Some(true));
+    }
+
+    #[test]
+    fn a_tests_directory_or_a_tests_module_file_is_test_code() {
+        let source = r#"
+fn build(app: &mut App) {
+    app.add_systems(Update, ProbeOnly);
+}
+"#;
+        let in_tests_dir = extract_in("crates/Demo/tests/plugin.rs", source);
+        assert_eq!(edge_flag(&in_tests_dir, "ProbeOnly", "Update"), Some(true));
+        let tests_module = extract_in("crates/Demo/src/Demo/tests.rs", source);
+        assert_eq!(edge_flag(&tests_module, "ProbeOnly", "Update"), Some(true));
+        let production = extract_in("crates/Demo/src/Demo/Plugin.rs", source);
+        assert_eq!(edge_flag(&production, "ProbeOnly", "Update"), Some(false));
     }
 }

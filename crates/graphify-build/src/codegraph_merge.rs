@@ -260,6 +260,7 @@ pub fn merge_codegraph_edges(kg: &mut KnowledgeGraph, project_root: &Path) -> Re
                                 source_location: None,
                                 weight: 1.0,
                                 provenance: Some("codegraph-merge".to_string()),
+                                test_only: false,
                                 extra,
                             };
 
@@ -388,6 +389,7 @@ mod tests {
             node_type: nt,
             community: None,
             extra: std::collections::HashMap::new(),
+            test_only: false,
         }
     }
 
@@ -403,6 +405,7 @@ mod tests {
             weight: 1.0,
             provenance: None,
             extra: std::collections::HashMap::new(),
+            test_only: false,
         }
     }
 

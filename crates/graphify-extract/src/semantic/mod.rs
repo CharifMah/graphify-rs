@@ -142,6 +142,7 @@ fn parse_semantic_response(text: &str, file_str: &str) -> Result<ExtractionResul
             node_type,
             community: None,
             extra: HashMap::new(),
+            test_only: false,
         });
     }
 
@@ -166,6 +167,7 @@ fn parse_semantic_response(text: &str, file_str: &str) -> Result<ExtractionResul
             weight: 1.0,
             provenance: Some("llm:semantic".to_string()),
             extra: HashMap::new(),
+            test_only: false,
         });
     }
 

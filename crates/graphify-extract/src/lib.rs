@@ -255,6 +255,7 @@ fn resolve_python_imports(result: &mut ExtractionResult) {
                             weight: 0.7,
                             provenance: Some("cross-file:python-star-import".to_string()),
                             extra: Default::default(),
+                            test_only: false,
                         });
                     }
                 }
@@ -470,6 +471,7 @@ fn resolve_cross_file_imports(result: &mut ExtractionResult) {
                     weight: 0.8,
                     provenance: Some("cross-file:import-resolve".to_string()),
                     extra: Default::default(),
+                    test_only: false,
                 });
                 continue;
             }
@@ -495,6 +497,7 @@ fn resolve_cross_file_imports(result: &mut ExtractionResult) {
                             weight: 0.8,
                             provenance: Some("cross-file:import-resolve:package".to_string()),
                             extra: HashMap::new(),
+                            test_only: false,
                         });
                     }
                 }
@@ -526,6 +529,7 @@ fn resolve_cross_file_imports(result: &mut ExtractionResult) {
                             weight: 0.85,
                             provenance: Some("cross-file:import-resolve".to_string()),
                             extra: HashMap::new(),
+                            test_only: false,
                         });
                     }
                 }
@@ -618,6 +622,7 @@ fn resolve_cross_file_symbols(result: &mut ExtractionResult) {
                 weight: 0.75,
                 provenance: Some("cross-file:symbol-resolve".to_string()),
                 extra: HashMap::new(),
+                test_only: false,
             });
         }
     }
@@ -841,6 +846,7 @@ fn resolve_cross_file_calls(result: &mut ExtractionResult) {
             weight: 0.5,
             provenance: Some("cross-file:call-resolve".to_string()),
             extra: HashMap::new(),
+            test_only: false,
         });
     }
 

@@ -106,7 +106,7 @@ struct EcsIndex<'a> {
 }
 
 impl<'a> EcsIndex<'a> {
-    fn build(graph: &'a KnowledgeGraph) -> Self {
+    fn build(graph: &'a KnowledgeGraph, include_tests: bool) -> Self {
         let mut index = Self {
             graph,
             schedules: BTreeMap::new(),
@@ -122,6 +122,7 @@ impl<'a> EcsIndex<'a> {
         };
 
         for (src, tgt, edge) in graph.edges_with_endpoints() {
+            let skipped = edge.test_only && !include_tests;
             match edge.relation.as_str() {
                 REL_REGISTERED_IN => {
                     if let Some((from, to)) = orient(
@@ -131,6 +132,9 @@ impl<'a> EcsIndex<'a> {
                         EcsKind::Schedule,
                     ) {
                         index.ecs_edges += 1;
+                        if skipped {
+                            continue;
+                        }
                         if ecs_kind(from) == Some(EcsKind::System) {
                             push(&mut index.systems_in_schedule, to, from);
                         } else {
@@ -146,6 +150,9 @@ impl<'a> EcsIndex<'a> {
                         EcsKind::Condition,
                     ) {
                         index.ecs_edges += 1;
+                        if skipped {
+                            continue;
+                        }
                         if ecs_kind(from) == Some(EcsKind::System) {
                             push(&mut index.conditions_of_system, from, to);
                         } else {
@@ -158,6 +165,9 @@ impl<'a> EcsIndex<'a> {
                     if let Some((from, to)) = orient(src, tgt, &[EcsKind::System], EcsKind::SystemSet)
                     {
                         index.ecs_edges += 1;
+                        if skipped {
+                            continue;
+                        }
                         push(&mut index.sets_of_system, from, to);
                     }
                 }
@@ -166,6 +176,9 @@ impl<'a> EcsIndex<'a> {
                         orient(src, tgt, &[EcsKind::SystemSet], EcsKind::Condition)
                     {
                         index.ecs_edges += 1;
+                        if skipped {
+                            continue;
+                        }
                         push(&mut index.conditions_of_set, from, to);
                         push(&mut index.gated_targets, to, from);
                     }
@@ -404,12 +417,13 @@ fn page(limit: usize, total: usize) -> (usize, bool) {
 pub(crate) fn handle_systems_in_schedule(graph: &KnowledgeGraph, args: &Value) -> Value {
     let query = args["schedule"].as_str().unwrap_or("");
     let limit = args["limit"].as_u64().unwrap_or(DEFAULT_SYSTEM_LIMIT) as usize;
+    let include_tests = args["inclure_tests"].as_bool().unwrap_or(false);
 
     if query.trim().is_empty() {
         return tool_result_error("Missing required parameter: schedule");
     }
 
-    let index = EcsIndex::build(graph);
+    let index = EcsIndex::build(graph, include_tests);
     if !index.has_ecs_edges() {
         return tool_result_error(NO_ECS_EDGES);
     }
@@ -444,6 +458,7 @@ pub(crate) fn handle_systems_in_schedule(graph: &KnowledgeGraph, args: &Value) -
     let schedule_label = index.label(&schedule_id).to_string();
     tool_result_compact(&json!({
         "schedule": {"id": schedule_id, "label": schedule_label},
+        "inclure_tests": include_tests,
         "limit": limit,
         "total": total,
         "returned": returned,
@@ -455,12 +470,13 @@ pub(crate) fn handle_systems_in_schedule(graph: &KnowledgeGraph, args: &Value) -
 pub(crate) fn handle_systems_gated_by(graph: &KnowledgeGraph, args: &Value) -> Value {
     let query = args["condition"].as_str().unwrap_or("");
     let limit = args["limit"].as_u64().unwrap_or(DEFAULT_SYSTEM_LIMIT) as usize;
+    let include_tests = args["inclure_tests"].as_bool().unwrap_or(false);
 
     if query.trim().is_empty() {
         return tool_result_error("Missing required parameter: condition");
     }
 
-    let index = EcsIndex::build(graph);
+    let index = EcsIndex::build(graph, include_tests);
     if !index.has_ecs_edges() {
         return tool_result_error(NO_ECS_EDGES);
     }
@@ -535,12 +551,13 @@ pub(crate) fn handle_systems_gated_by(graph: &KnowledgeGraph, args: &Value) -> V
 pub(crate) fn handle_set_members(graph: &KnowledgeGraph, args: &Value) -> Value {
     let query = args["set"].as_str().unwrap_or("");
     let limit = args["limit"].as_u64().unwrap_or(DEFAULT_SYSTEM_LIMIT) as usize;
+    let include_tests = args["inclure_tests"].as_bool().unwrap_or(false);
 
     if query.trim().is_empty() {
         return tool_result_error("Missing required parameter: set");
     }
 
-    let index = EcsIndex::build(graph);
+    let index = EcsIndex::build(graph, include_tests);
     if !index.has_ecs_edges() {
         return tool_result_error(NO_ECS_EDGES);
     }
@@ -617,12 +634,13 @@ pub(crate) fn handle_set_members(graph: &KnowledgeGraph, args: &Value) -> Value 
 pub(crate) fn handle_conditions_in_schedule(graph: &KnowledgeGraph, args: &Value) -> Value {
     let query = args["schedule"].as_str().unwrap_or("");
     let limit = args["limit"].as_u64().unwrap_or(DEFAULT_CONDITION_LIMIT) as usize;
+    let include_tests = args["inclure_tests"].as_bool().unwrap_or(false);
 
     if query.trim().is_empty() {
         return tool_result_error("Missing required parameter: schedule");
     }
 
-    let index = EcsIndex::build(graph);
+    let index = EcsIndex::build(graph, include_tests);
     if !index.has_ecs_edges() {
         return tool_result_error(NO_ECS_EDGES);
     }
@@ -661,12 +679,13 @@ pub(crate) fn handle_conditions_in_schedule(graph: &KnowledgeGraph, args: &Value
 
 pub(crate) fn handle_schedule_summary(graph: &KnowledgeGraph, args: &Value) -> Value {
     let query = args["schedule"].as_str().unwrap_or("");
+    let include_tests = args["inclure_tests"].as_bool().unwrap_or(false);
 
     if query.trim().is_empty() {
         return tool_result_error("Missing required parameter: schedule");
     }
 
-    let index = EcsIndex::build(graph);
+    let index = EcsIndex::build(graph, include_tests);
     if !index.has_ecs_edges() {
         return tool_result_error(NO_ECS_EDGES);
     }
@@ -698,6 +717,7 @@ pub(crate) fn handle_schedule_summary(graph: &KnowledgeGraph, args: &Value) -> V
     let schedule_label = index.label(&schedule_id).to_string();
     tool_result_compact(&json!({
         "schedule": {"id": schedule_id, "label": schedule_label},
+        "inclure_tests": include_tests,
         "systems": index.systems_of(&schedule_id).len(),
         "sets": index.sets_registered_in(&schedule_id).len(),
         "sets_with_members": sets.len(),

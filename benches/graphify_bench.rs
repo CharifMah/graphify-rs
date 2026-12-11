@@ -17,6 +17,7 @@ fn make_node(id: &str) -> GraphNode {
         node_type: NodeType::Function,
         community: None,
         extra: HashMap::new(),
+        test_only: false,
     }
 }
 
@@ -32,6 +33,7 @@ fn make_edge(src: &str, tgt: &str) -> GraphEdge {
         weight: 1.0,
         extra: HashMap::new(),
         provenance: None,
+        test_only: false,
     }
 }
 

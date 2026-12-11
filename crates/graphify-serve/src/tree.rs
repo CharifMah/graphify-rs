@@ -190,6 +190,7 @@ mod tests {
             node_type: NodeType::Function,
             community: None,
             extra: Default::default(),
+            test_only: false,
         }
     }
 

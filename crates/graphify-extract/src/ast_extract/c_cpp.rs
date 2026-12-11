@@ -32,6 +32,7 @@ pub(crate) fn extract_c_cpp(path: &Path, source: &str, lang: &str) -> Extraction
             node_type: NodeType::Module,
             community: None,
             extra: HashMap::new(),
+            test_only: false,
         });
         result.edges.push(make_edge(
             &file_id,

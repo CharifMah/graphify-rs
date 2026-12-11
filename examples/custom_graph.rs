@@ -35,6 +35,7 @@ fn main() -> anyhow::Result<()> {
             node_type: node_type.clone(),
             community: None,
             extra: HashMap::new(),
+            test_only: false,
         })?;
     }
 
@@ -102,6 +103,7 @@ fn main() -> anyhow::Result<()> {
             weight: 1.0,
             provenance: None,
             extra: HashMap::new(),
+            test_only: false,
         })?;
     }
 

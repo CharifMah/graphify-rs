@@ -52,6 +52,7 @@ pub(crate) fn handle_class_like(
             node_type,
             community: None,
             extra: HashMap::new(),
+            test_only: false,
         });
         ctx.edges.push(make_edge(
             ctx.file_nid,
@@ -129,6 +130,7 @@ pub(crate) fn handle_go_type_spec(
             node_type,
             community: None,
             extra: HashMap::new(),
+            test_only: false,
         });
         ctx.edges
             .push(make_edge(ctx.file_nid, &nid, "defines", ctx.str_path, line));
@@ -171,6 +173,7 @@ pub(crate) fn handle_rust_impl(
             weight: 1.0,
             provenance: Some("ast:implements".to_string()),
             extra: HashMap::new(),
+            test_only: false,
         });
     }
 
@@ -267,6 +270,7 @@ pub(crate) fn handle_function(
             node_type,
             community: None,
             extra: HashMap::new(),
+            test_only: false,
         });
 
         let parent_nid = parent_class_nid.unwrap_or(ctx.file_nid);

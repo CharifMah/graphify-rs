@@ -503,6 +503,7 @@ pub(crate) fn add_import_node(
         node_type,
         community: None,
         extra: HashMap::new(),
+        test_only: false,
     });
 
     let mut extra: HashMap<String, Value> = HashMap::new();
@@ -526,5 +527,6 @@ pub(crate) fn add_import_node(
         weight: 1.0,
         provenance: Some("ast:import".to_string()),
         extra,
+        test_only: false,
     });
 }

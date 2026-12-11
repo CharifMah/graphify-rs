@@ -81,6 +81,7 @@ pub(crate) fn extract_js_ts(path: &Path, source: &str, lang: &str) -> Extraction
                     node_type: NodeType::Module,
                     community: None,
                     extra: HashMap::new(),
+                    test_only: false,
                 });
                 result.edges.push(make_edge(
                     &file_id,
@@ -101,6 +102,7 @@ pub(crate) fn extract_js_ts(path: &Path, source: &str, lang: &str) -> Extraction
                 node_type: NodeType::Module,
                 community: None,
                 extra: HashMap::new(),
+                test_only: false,
             });
             result.edges.push(make_edge(
                 &file_id,
@@ -126,6 +128,7 @@ pub(crate) fn extract_js_ts(path: &Path, source: &str, lang: &str) -> Extraction
                 node_type: NodeType::Module,
                 community: None,
                 extra: HashMap::new(),
+                test_only: false,
             });
             result.edges.push(make_edge(
                 &file_id,

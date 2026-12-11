@@ -105,6 +105,7 @@ pub(crate) fn extract_python(path: &Path, source: &str) -> ExtractionResult {
                 node_type: NodeType::Module,
                 community: None,
                 extra: HashMap::new(),
+                test_only: false,
             });
             result.edges.push(make_edge(
                 &file_id,

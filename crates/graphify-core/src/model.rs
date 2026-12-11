@@ -74,8 +74,15 @@ pub struct GraphNode {
     pub node_type: NodeType,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub community: Option<usize>,
+    /// Every registration site sits in test code (`#[cfg(test)]`, `tests/`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub test_only: bool,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_confidence_score() -> f64 {
@@ -101,6 +108,9 @@ pub struct GraphEdge {
     pub weight: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provenance: Option<String>,
+    /// Registration site sits in test code (`#[cfg(test)]`, `tests/`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub test_only: bool,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -223,6 +233,7 @@ mod tests {
             node_type: NodeType::Class,
             community: None,
             extra: HashMap::new(),
+            test_only: false,
         }
     }
 
@@ -238,6 +249,7 @@ mod tests {
             weight: 1.0,
             provenance: None,
             extra: HashMap::new(),
+            test_only: false,
         }
     }
 

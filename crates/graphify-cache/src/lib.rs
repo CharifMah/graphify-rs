@@ -16,7 +16,7 @@ const CACHE_DIR: &str = "graphify-rs-out/cache";
 
 /// Bumped whenever extraction semantics change, so an upgraded binary never
 /// reuses results produced by an older extractor.
-pub const CACHE_SCHEMA: u32 = 4;
+pub const CACHE_SCHEMA: u32 = 5;
 
 /// Errors from the cache layer.
 #[derive(Debug, Error)]

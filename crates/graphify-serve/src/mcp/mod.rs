@@ -405,6 +405,7 @@ mod tests {
             node_type: NodeType::Class,
             community,
             extra: HashMap::new(),
+            test_only: false,
         }
     }
 
@@ -420,6 +421,7 @@ mod tests {
             weight: 1.0,
             provenance: None,
             extra: HashMap::new(),
+            test_only: false,
         }
     }
 
@@ -1100,6 +1102,7 @@ mod tests {
             node_type,
             community: None,
             extra: HashMap::new(),
+            test_only: false,
         }
     }
 
@@ -1115,6 +1118,7 @@ mod tests {
             weight: 1.0,
             provenance: None,
             extra: HashMap::new(),
+            test_only: false,
         }
     }
 
@@ -1178,6 +1182,99 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    const TEST_PROBE: &str = "system:Probe.rs:Count";
+
+    /// `ecs_graph()` plus one system registered only from a `#[cfg(test)]` module.
+    fn ecs_graph_with_test_wiring() -> KnowledgeGraph {
+        let mut g = ecs_graph();
+        g.add_node(ecs_node(TEST_PROBE, "Count", NodeType::Function))
+            .unwrap();
+        for (source, target, relation) in [
+            (TEST_PROBE, "schedule:Update", "registered_in"),
+            (TEST_PROBE, PARTY_SET, "in_set"),
+        ] {
+            let mut edge = ecs_edge(source, target, relation);
+            edge.test_only = true;
+            g.add_edge(edge).unwrap();
+        }
+        g
+    }
+
+    #[test]
+    fn test_systems_in_schedule_ignores_test_only_wiring_by_default() {
+        let g = ecs_graph_with_test_wiring();
+
+        let parsed: Value = serde_json::from_str(&tool_text(
+            &g,
+            "systems_in_schedule",
+            json!({"schedule": "Update"}),
+        ))
+        .unwrap();
+        assert_eq!(parsed["inclure_tests"], false);
+        assert_eq!(parsed["total"], 4);
+        assert!(
+            parsed["systems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["id"] != TEST_PROBE)
+        );
+
+        let with_tests: Value = serde_json::from_str(&tool_text(
+            &g,
+            "systems_in_schedule",
+            json!({"schedule": "Update", "inclure_tests": true}),
+        ))
+        .unwrap();
+        assert_eq!(with_tests["inclure_tests"], true);
+        assert_eq!(with_tests["total"], 5);
+        assert!(
+            with_tests["systems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == TEST_PROBE)
+        );
+    }
+
+    #[test]
+    fn test_schedule_summary_ignores_test_only_wiring_by_default() {
+        let g = ecs_graph_with_test_wiring();
+
+        let parsed: Value =
+            serde_json::from_str(&tool_text(&g, "schedule_summary", json!({"schedule": "Update"})))
+                .unwrap();
+        assert_eq!(parsed["systems"], 4);
+
+        let with_tests: Value = serde_json::from_str(&tool_text(
+            &g,
+            "schedule_summary",
+            json!({"schedule": "Update", "inclure_tests": true}),
+        ))
+        .unwrap();
+        assert_eq!(with_tests["systems"], 5);
+    }
+
+    #[test]
+    fn test_set_members_ignores_test_only_wiring_by_default() {
+        let g = ecs_graph_with_test_wiring();
+        let parsed: Value = serde_json::from_str(&tool_text(
+            &g,
+            "set_members",
+            json!({"set": "SystemesDePartie::SurLaPlanete"}),
+        ))
+        .unwrap();
+        assert_eq!(parsed["total"], 2);
+
+        let with_tests: Value = serde_json::from_str(&tool_text(
+            &g,
+            "set_members",
+            json!({"set": "SystemesDePartie::SurLaPlanete", "inclure_tests": true}),
+        ))
+        .unwrap();
+        assert_eq!(with_tests["total"], 3);
     }
 
     #[test]

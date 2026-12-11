@@ -58,6 +58,7 @@ fn extract_with_treesitter(
         node_type: NodeType::File,
         community: None,
         extra: HashMap::new(),
+        test_only: false,
     });
 
     {
@@ -107,6 +108,7 @@ fn extract_with_treesitter(
                     weight: 1.0,
                     provenance: Some("ast:call-resolve".to_string()),
                     extra: HashMap::new(),
+                    test_only: false,
                 });
             }
         }
@@ -144,6 +146,7 @@ fn extract_with_treesitter(
                             weight: 1.0,
                             provenance: Some("ast:ruby-call-heuristic".to_string()),
                             extra: HashMap::new(),
+                            test_only: false,
                         });
                     }
                 }
@@ -414,5 +417,6 @@ pub(crate) fn make_edge(
         weight: 1.0,
         provenance: Some(format!("ast:{relation}")),
         extra: HashMap::new(),
+        test_only: false,
     }
 }

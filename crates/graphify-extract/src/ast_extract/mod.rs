@@ -186,6 +186,7 @@ pub(crate) fn make_file_node(path: &Path) -> GraphNode {
         node_type: NodeType::File,
         community: None,
         extra: HashMap::new(),
+        test_only: false,
     }
 }
 
@@ -199,6 +200,7 @@ pub(crate) fn make_node(name: &str, path: &Path, node_type: NodeType, line: usiz
         node_type,
         community: None,
         extra: HashMap::new(),
+        test_only: false,
     }
 }
 
@@ -220,6 +222,7 @@ pub(crate) fn make_edge(
         weight: 1.0,
         provenance: Some(format!("regex:{relation}")),
         extra: HashMap::new(),
+        test_only: false,
     }
 }
 

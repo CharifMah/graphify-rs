@@ -78,6 +78,7 @@ pub(crate) fn extract_go(path: &Path, source: &str) -> ExtractionResult {
             node_type: NodeType::Package,
             community: None,
             extra: HashMap::new(),
+            test_only: false,
         });
         result.edges.push(make_edge(
             &file_id,
@@ -102,6 +103,7 @@ pub(crate) fn extract_go(path: &Path, source: &str) -> ExtractionResult {
                 node_type: NodeType::Package,
                 community: None,
                 extra: HashMap::new(),
+                test_only: false,
             });
             result.edges.push(make_edge(
                 &file_id,

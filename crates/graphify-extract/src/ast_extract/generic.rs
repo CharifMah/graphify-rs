@@ -65,6 +65,7 @@ pub(crate) fn extract_generic(path: &Path, source: &str, _lang: &str) -> Extract
             node_type: NodeType::Module,
             community: None,
             extra: HashMap::new(),
+            test_only: false,
         });
         result.edges.push(make_edge(
             &file_id,

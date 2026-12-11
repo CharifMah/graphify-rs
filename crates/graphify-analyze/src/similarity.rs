@@ -193,6 +193,7 @@ mod tests {
             node_type,
             community: None,
             extra: Default::default(),
+            test_only: false,
         })
         .unwrap();
     }
@@ -209,6 +210,7 @@ mod tests {
             weight: 1.0,
             provenance: None,
             extra: Default::default(),
+            test_only: false,
         })
         .unwrap();
     }
